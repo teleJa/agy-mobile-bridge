@@ -24,9 +24,10 @@ import { MarkdownView } from './MarkdownView.js';
 
 interface ArtifactsTabProps {
   conversationId: string;
+  onCountChange?: (count: number) => void;
 }
 
-export function ArtifactsTab({ conversationId }: ArtifactsTabProps) {
+export function ArtifactsTab({ conversationId, onCountChange }: ArtifactsTabProps) {
   const [artifacts, setArtifacts] = useState<ArtifactSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -44,12 +45,13 @@ export function ArtifactsTab({ conversationId }: ArtifactsTabProps) {
     try {
       const items = await listArtifacts(conversationId);
       setArtifacts(items);
+      onCountChange?.(items.length);
     } catch (err) {
       setError(getFriendlyErrorMessage(err));
     } finally {
       setLoading(false);
     }
-  }, [conversationId]);
+  }, [conversationId, onCountChange]);
 
   useEffect(() => {
     setSelected(null);

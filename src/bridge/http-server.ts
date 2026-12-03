@@ -18,6 +18,8 @@ import { fileURLToPath } from 'node:url';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
   CSRF_HEADER_NAME,
+  DEFAULT_MODEL_ID,
+  DEFAULT_PROJECT_MODE,
   MOBILE_MESSAGE_TITLE,
   MOBILE_ROUTES,
   SECURITY,
@@ -31,7 +33,10 @@ import type {
   ConversationRunState,
   ConversationSummary,
   CreateConversationRequest,
+  DefaultProjectMode,
   MobileApiResponse,
+  MobileSettingsResponse,
+  MobileUpdateSettingsRequest,
   PairExchangeRequest,
   PairExchangeResponse,
   SendMessageRequest,
@@ -50,6 +55,10 @@ import {
   buildSessionCookie,
   type AuthManager,
 } from './auth.js';
+import {
+  parseSettingsUpdate,
+  validateModelId,
+} from './settings.js';
 import {
   APP_UPDATE_APK_MIME_TYPE,
   APP_UPDATE_DOWNLOAD_FILENAME,
@@ -99,6 +108,12 @@ export interface MobileHttpServerOptions {
   auth: AuthManager;
   getTransport: () => TransportInfo | null;
   isReadOnly: () => boolean;
+  getDefaultModel?: () => string;
+  getDefaultProjectMode?: () => DefaultProjectMode;
+  onUpdateSettings?: (
+    patch: MobileUpdateSettingsRequest,
+    context: { deviceId: string },
+  ) => Promise<MobileSettingsResponse>;
   dataDir?: string;
   mobileUiDir?: string;
   heartbeatIntervalMs?: number;
@@ -316,6 +331,12 @@ export function mapBackendError(err: unknown): HttpRequestError {
   if (code === 'PAYLOAD_TOO_LARGE' || lower.includes('too large') || lower.includes('exceeds')) {
     return new HttpRequestError(413, 'PAYLOAD_TOO_LARGE', message);
   }
+  if (code === 'READ_ONLY') {
+    return new HttpRequestError(403, 'READ_ONLY', message);
+  }
+  if (code === 'INVALID_REQUEST') {
+    return new HttpRequestError(400, 'INVALID_REQUEST', message);
+  }
   if (code === 'INVALID_ARGUMENT' || lower.includes('invalid')) {
     return new HttpRequestError(400, 'BAD_REQUEST', message);
   }
@@ -327,6 +348,12 @@ export class MobileHttpServer {
   private readonly auth: AuthManager;
   private readonly getTransport: () => TransportInfo | null;
   private readonly isReadOnly: () => boolean;
+  private readonly getDefaultModel: () => string;
+  private readonly getDefaultProjectMode: () => DefaultProjectMode;
+  private readonly onUpdateSettings?: (
+    patch: MobileUpdateSettingsRequest,
+    context: { deviceId: string },
+  ) => Promise<MobileSettingsResponse>;
   private readonly dataDir: string;
   private readonly mobileUiDir: string;
   private readonly heartbeatIntervalMs: number;
@@ -342,6 +369,9 @@ export class MobileHttpServer {
     this.auth = options.auth;
     this.getTransport = options.getTransport;
     this.isReadOnly = options.isReadOnly;
+    this.getDefaultModel = options.getDefaultModel ?? (() => DEFAULT_MODEL_ID);
+    this.getDefaultProjectMode = options.getDefaultProjectMode ?? (() => DEFAULT_PROJECT_MODE);
+    this.onUpdateSettings = options.onUpdateSettings;
     this.dataDir = options.dataDir
       ? resolve(options.dataDir)
       : resolveDefaultUpdatesDataDir();
@@ -413,10 +443,12 @@ export class MobileHttpServer {
     return counts;
   }
 
-  broadcastBridgeSettings(readOnly: boolean): void {
+  broadcastBridgeSettings(settings: MobileSettingsResponse): void {
     const payload = JSON.stringify({
       type: 'bridge_settings',
-      readOnly,
+      readOnly: settings.readOnly,
+      defaultModel: settings.defaultModel,
+      defaultProjectMode: settings.defaultProjectMode,
     } satisfies WsServerEvent);
     for (const client of this.clients.values()) {
       if (client.ws.readyState === WebSocket.OPEN) {
@@ -601,6 +633,8 @@ export class MobileHttpServer {
         type: 'hello',
         deviceId: client.deviceId,
         readOnly: this.isReadOnly(),
+        defaultModel: this.getDefaultModel(),
+        defaultProjectMode: this.getDefaultProjectMode(),
         capabilities: this.backend.capabilities,
         serverTime: new Date().toISOString(),
       });
@@ -869,6 +903,8 @@ export class MobileHttpServer {
         device: result.device,
         csrfToken: result.csrfToken,
         readOnly: this.isReadOnly(),
+        defaultModel: this.getDefaultModel(),
+        defaultProjectMode: this.getDefaultProjectMode(),
         transport: transport.mode,
         capabilities: this.backend.capabilities,
       };
@@ -1150,10 +1186,63 @@ export class MobileHttpServer {
         device: session.device,
         csrfToken: session.csrfToken,
         readOnly: this.isReadOnly(),
+        defaultModel: this.getDefaultModel(),
+        defaultProjectMode: this.getDefaultProjectMode(),
         transport: transport.mode,
         capabilities: this.backend.capabilities,
       };
       sendJson(res, 200, { ok: true, data }, transport);
+      return;
+    }
+
+    if (method === 'GET' && pathname === MOBILE_ROUTES.SETTINGS) {
+      const data: MobileSettingsResponse = {
+        readOnly: this.isReadOnly(),
+        defaultModel: this.getDefaultModel(),
+        defaultProjectMode: this.getDefaultProjectMode(),
+      };
+      sendJson(res, 200, { ok: true, data }, transport);
+      return;
+    }
+
+    if (method === 'PATCH' && pathname === MOBILE_ROUTES.SETTINGS) {
+      if (this.isReadOnly()) {
+        sendJson(
+          res,
+          403,
+          { ok: false, error: 'Bridge is in read-only mode', code: 'READ_ONLY' },
+          transport,
+        );
+        return;
+      }
+      const body = await readJsonBody(req, SECURITY.MAX_HTTP_BODY_BYTES);
+      const parsed = parseSettingsUpdate(body);
+      if (!parsed.ok) {
+        sendJson(
+          res,
+          400,
+          { ok: false, error: parsed.error, code: 'INVALID_REQUEST' },
+          transport,
+        );
+        return;
+      }
+      if (!this.onUpdateSettings) {
+        sendJson(
+          res,
+          501,
+          {
+            ok: false,
+            error: 'Updating bridge settings is not configured',
+            code: 'NOT_IMPLEMENTED',
+          },
+          transport,
+        );
+        return;
+      }
+      const updated = await this.onUpdateSettings(parsed.data, {
+        deviceId: session.device.deviceId,
+      });
+      sendJson(res, 200, { ok: true, data: updated }, transport);
       return;
     }
 
@@ -1214,16 +1303,52 @@ export class MobileHttpServer {
         );
         return;
       }
+      let resolvedModel: string;
+      if (body.model === undefined || body.model === null) {
+        resolvedModel = this.getDefaultModel();
+      } else if (typeof body.model === 'string') {
+        const trimmedModel = body.model.trim();
+        if (trimmedModel.length === 0) {
+          resolvedModel = this.getDefaultModel();
+        } else {
+          const validModel = validateModelId(trimmedModel);
+          if (!validModel) {
+            sendJson(
+              res,
+              400,
+              {
+                ok: false,
+                error:
+                  'Invalid model: must be a non-empty string (1..120 chars) matching /^[a-zA-Z0-9._:-]+$/.',
+                code: 'INVALID_REQUEST',
+              },
+              transport,
+            );
+            return;
+          }
+          resolvedModel = validModel;
+        }
+      } else {
+        sendJson(
+          res,
+          400,
+          { ok: false, error: 'model must be a string', code: 'INVALID_REQUEST' },
+          transport,
+        );
+        return;
+      }
+
       const created = await this.backend.createConversation({
         prompt,
         projectId: typeof body.projectId === 'string' ? body.projectId : undefined,
         title: typeof body.title === 'string' ? body.title : undefined,
-        model: typeof body.model === 'string' ? body.model : undefined,
+        model: resolvedModel,
       });
       this.auth.audit.log('conversation_created', {
         deviceId: session.device.deviceId,
         conversationId: created.id,
         projectId: created.projectId,
+        model: resolvedModel,
       });
       sendJson(res, 201, { ok: true, data: created }, transport);
       return;

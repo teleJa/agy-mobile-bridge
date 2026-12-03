@@ -21,8 +21,26 @@ export const MCP_TOOLS = {
   STOP_BRIDGE: 'mobile_connect_stop',
   REGENERATE_QR: 'mobile_connect_regenerate_qr',
   SET_READ_ONLY: 'mobile_connect_set_read_only',
+  SET_DEFAULT_MODEL: 'mobile_connect_set_default_model',
   REVOKE_DEVICE: 'mobile_connect_revoke_device',
 } as const;
+
+// ---------------------------------------------------------------------------
+// Default settings & built-in model catalog
+// ---------------------------------------------------------------------------
+
+export const DEFAULT_MODEL_ID = 'pro';
+export const DEFAULT_PROJECT_MODE = 'remember_last' as const;
+
+export const MODEL_CATALOG = [
+  { id: 'pro', label: 'Pro', badge: '强推理', description: '深度推理与复杂编码，架构排障首选', group: 'tier' },
+  { id: 'flash', label: 'Flash', badge: '均衡快速', description: '速度与质量兼顾，适合日常开发协作', group: 'tier' },
+  { id: 'flash_lite', label: 'Flash Lite', badge: '极速轻量', description: '极速低延迟响应，适合快速问答微调', group: 'tier' },
+  { id: 'claude-sonnet-5-5-high', label: 'Claude Sonnet 5.5 (High)', description: '高质量工程代码实现与精细重构', group: 'specific' },
+  { id: 'claude-opus-5-5-high', label: 'Claude Opus 5.5 (High)', description: '旗舰深度推理，适合高难度系统设计', group: 'specific' },
+  { id: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)', description: '超长上下文高速推理，适合跨仓库分析', group: 'specific' },
+  { id: 'gemini-4-neon-xhigh', label: 'Gemini 4 Neon (XHigh)', description: '极限推理深度，适合复杂多步系统任务', group: 'specific' },
+] as const;
 
 // ---------------------------------------------------------------------------
 // Persistent files under `${PLUGIN_DATA}` (all written with mode 0600)
@@ -49,6 +67,7 @@ export const CONTROL_ROUTES = {
   STOP: '/control/stop',
   REGENERATE_QR: '/control/qr/regenerate',
   SET_READ_ONLY: '/control/settings/read-only',
+  SET_DEFAULT_MODEL: '/control/settings/default-model',
   REVOKE_DEVICE: '/control/devices/revoke',
   DEVICES: '/control/devices',
 } as const;
@@ -63,6 +82,7 @@ export const MOBILE_ROUTES = {
   PAIR_EXCHANGE: '/api/pair/exchange',
   SESSION_ME: '/api/session/me',
   SESSION_LOGOUT: '/api/session/logout',
+  SETTINGS: '/api/settings',
   PROJECTS: '/api/projects',
   CONVERSATIONS: '/api/conversations',
   CONVERSATION_DETAIL: '/api/conversations/:id',

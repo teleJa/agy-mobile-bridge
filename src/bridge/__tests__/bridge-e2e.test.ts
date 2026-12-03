@@ -18,6 +18,8 @@ import {
   CONTROL_ROUTES,
   CSRF_HEADER_NAME,
   DATA_FILES,
+  DEFAULT_MODEL_ID,
+  DEFAULT_PROJECT_MODE,
   ENV_ALLOW_LOOPBACK,
   MOBILE_MESSAGE_TITLE,
   MOBILE_ROUTES,
@@ -29,8 +31,11 @@ import type {
   BridgeStatus,
   ControlApiResponse,
   ConversationSummary,
+  CreateConversationRequest,
   MobileApiResponse,
+  MobileSettingsResponse,
   PairExchangeResponse,
+  SessionMeResponse,
   TranscriptEntry,
   WsServerEvent,
 } from '../../shared/types.js';
@@ -87,6 +92,7 @@ function rawHttp(options: {
 
 function createMockBackend() {
   const sentMessages: Array<{ conversationId: string; content: string; title?: string }> = [];
+  const createdConversations: CreateConversationRequest[] = [];
   const listeners = new Map<string, Set<TranscriptSubscriptionListener>>();
 
   const sampleConv: ConversationSummary = {
@@ -167,9 +173,10 @@ function createMockBackend() {
       };
     },
     async createConversation(req) {
+      createdConversations.push(req);
       return {
         ...sampleConv,
-        id: 'conv-created',
+        id: `conv-created-${createdConversations.length}`,
         title: req.title ?? 'New Mobile Chat',
         summary: req.prompt,
       };
@@ -253,7 +260,7 @@ function createMockBackend() {
     }
   }
 
-  return { backend, sentMessages, emitTranscript };
+  return { backend, sentMessages, createdConversations, emitTranscript };
 }
 
 function nextWsMessage(ws: WebSocket): Promise<WsServerEvent> {
@@ -275,7 +282,7 @@ describe('bridge end-to-end: Control API + Mobile HTTP/WS security + pairing + l
     writeFileSync(join(mobileUiDir, 'index.html'), '<!doctype html><html><body>PWA</body></html>');
     writeFileSync(join(mobileUiDir, 'assets', 'app.js'), 'console.log("ok");');
 
-    const { backend, sentMessages, emitTranscript } = createMockBackend();
+    const { backend, sentMessages, createdConversations, emitTranscript } = createMockBackend();
     const controller = new BridgeController({
       dataDir,
       backend,
@@ -328,6 +335,8 @@ describe('bridge end-to-end: Control API + Mobile HTTP/WS security + pairing + l
       if (!statusBeforeJson.ok) return;
       assert.equal(statusBeforeJson.data.state, 'stopped');
       assert.equal(statusBeforeJson.data.pairing, null);
+      assert.equal(statusBeforeJson.data.defaultModel, DEFAULT_MODEL_ID);
+      assert.equal(statusBeforeJson.data.defaultProjectMode, DEFAULT_PROJECT_MODE);
 
       // Start bridge in loopback test mode via Control API.
       const startRes = await rawHttp({
@@ -448,6 +457,8 @@ describe('bridge end-to-end: Control API + Mobile HTTP/WS security + pairing + l
       if (!pairJson.ok) return;
       const { csrfToken, device } = pairJson.data;
       assert.equal(device.tailscaleUser, 'alice@github');
+      assert.equal(pairJson.data.defaultModel, DEFAULT_MODEL_ID);
+      assert.equal(pairJson.data.defaultProjectMode, DEFAULT_PROJECT_MODE);
 
       // Single-use burn verified over HTTP.
       const replayRes = await rawHttp({
@@ -577,6 +588,8 @@ describe('bridge end-to-end: Control API + Mobile HTTP/WS security + pairing + l
       if (hello.type === 'hello') {
         assert.equal(hello.deviceId, device.deviceId);
         assert.equal(hello.readOnly, false);
+        assert.equal(hello.defaultModel, DEFAULT_MODEL_ID);
+        assert.equal(hello.defaultProjectMode, DEFAULT_PROJECT_MODE);
       }
 
       const pongPromise = nextWsMessage(ws);
@@ -609,6 +622,182 @@ describe('bridge end-to-end: Control API + Mobile HTTP/WS security + pairing + l
         assert.equal(entriesEvent.entries[0]?.content, 'Live reply from desktop!');
       }
 
+      // PATCH /api/settings without CSRF -> 403 INVALID_CSRF.
+      const settingsNoCsrf = await rawHttp({
+        port: localPort,
+        method: 'PATCH',
+        path: MOBILE_ROUTES.SETTINGS,
+        headers: {
+          Host: host,
+          Origin: origin,
+          Cookie: cookiePair,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ defaultModel: 'flash' }),
+      });
+      assert.equal(settingsNoCsrf.status, 403);
+      assert.equal(JSON.parse(settingsNoCsrf.body).code, 'INVALID_CSRF');
+
+      // PATCH /api/settings with invalid model ID -> 400 INVALID_REQUEST.
+      const settingsBadModel = await rawHttp({
+        port: localPort,
+        method: 'PATCH',
+        path: MOBILE_ROUTES.SETTINGS,
+        headers: {
+          Host: host,
+          Origin: origin,
+          Cookie: cookiePair,
+          [CSRF_HEADER_NAME]: csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ defaultModel: 'invalid model/id!' }),
+      });
+      assert.equal(settingsBadModel.status, 400);
+      assert.equal(JSON.parse(settingsBadModel.body).code, 'INVALID_REQUEST');
+
+      // PATCH /api/settings valid update -> 200, persists, broadcasts bridge_settings over WS.
+      const mobileSettingsWsPromise = nextWsMessage(ws);
+      const patchSettingsRes = await rawHttp({
+        port: localPort,
+        method: 'PATCH',
+        path: MOBILE_ROUTES.SETTINGS,
+        headers: {
+          Host: host,
+          Origin: origin,
+          Cookie: cookiePair,
+          [CSRF_HEADER_NAME]: csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ defaultModel: 'flash', defaultProjectMode: 'none' }),
+      });
+      assert.equal(patchSettingsRes.status, 200);
+      const patchSettingsJson = JSON.parse(
+        patchSettingsRes.body,
+      ) as MobileApiResponse<MobileSettingsResponse>;
+      assert.deepEqual(patchSettingsJson, {
+        ok: true,
+        data: {
+          readOnly: false,
+          defaultModel: 'flash',
+          defaultProjectMode: 'none',
+        },
+      });
+      const mobileSettingsWs = await mobileSettingsWsPromise;
+      assert.deepEqual(mobileSettingsWs, {
+        type: 'bridge_settings',
+        readOnly: false,
+        defaultModel: 'flash',
+        defaultProjectMode: 'none',
+      });
+
+      // GET /api/session/me reflects updated defaultModel & defaultProjectMode.
+      const meAfterSettings = await rawHttp({
+        port: localPort,
+        path: MOBILE_ROUTES.SESSION_ME,
+        headers: { Host: host, Cookie: cookiePair },
+      });
+      assert.equal(meAfterSettings.status, 200);
+      const meAfterSettingsJson = JSON.parse(
+        meAfterSettings.body,
+      ) as MobileApiResponse<SessionMeResponse>;
+      assert.equal(meAfterSettingsJson.ok, true);
+      if (meAfterSettingsJson.ok) {
+        assert.equal(meAfterSettingsJson.data.defaultModel, 'flash');
+        assert.equal(meAfterSettingsJson.data.defaultProjectMode, 'none');
+      }
+
+      // Control API SET_DEFAULT_MODEL -> updates settings, broadcasts bridge_settings, returns BridgeStatus.
+      const controlSettingsWsPromise = nextWsMessage(ws);
+      const controlSetModelRes = await rawHttp({
+        port: controlInfo.port,
+        method: 'POST',
+        path: CONTROL_ROUTES.SET_DEFAULT_MODEL,
+        headers: {
+          [CONTROL_AUTH_HEADER]: controlInfo.token,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ defaultModel: 'claude-sonnet-5-5-high' }),
+      });
+      assert.equal(controlSetModelRes.status, 200);
+      const controlSetModelJson = JSON.parse(
+        controlSetModelRes.body,
+      ) as ControlApiResponse<BridgeStatus>;
+      assert.equal(controlSetModelJson.ok, true);
+      if (controlSetModelJson.ok) {
+        assert.equal(controlSetModelJson.data.defaultModel, 'claude-sonnet-5-5-high');
+        assert.equal(controlSetModelJson.data.defaultProjectMode, 'none');
+      }
+      const controlSettingsWs = await controlSettingsWsPromise;
+      assert.deepEqual(controlSettingsWs, {
+        type: 'bridge_settings',
+        readOnly: false,
+        defaultModel: 'claude-sonnet-5-5-high',
+        defaultProjectMode: 'none',
+      });
+
+      // Control API SET_DEFAULT_MODEL rejects invalid model ID with 400 INVALID_REQUEST.
+      const controlBadModelRes = await rawHttp({
+        port: controlInfo.port,
+        method: 'POST',
+        path: CONTROL_ROUTES.SET_DEFAULT_MODEL,
+        headers: {
+          [CONTROL_AUTH_HEADER]: controlInfo.token,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ defaultModel: '   ' }),
+      });
+      assert.equal(controlBadModelRes.status, 400);
+      assert.equal(JSON.parse(controlBadModelRes.body).code, 'INVALID_REQUEST');
+
+      // POST /api/conversations with omitted or whitespace model automatically uses persisted defaultModel.
+      const createOmittedRes = await rawHttp({
+        port: localPort,
+        method: 'POST',
+        path: MOBILE_ROUTES.CONVERSATIONS,
+        headers: {
+          Host: host,
+          Origin: origin,
+          Cookie: cookiePair,
+          [CSRF_HEADER_NAME]: csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ prompt: 'Use default model' }),
+      });
+      assert.equal(createOmittedRes.status, 201);
+      assert.equal(createdConversations[0]?.model, 'claude-sonnet-5-5-high');
+
+      const createBlankModelRes = await rawHttp({
+        port: localPort,
+        method: 'POST',
+        path: MOBILE_ROUTES.CONVERSATIONS,
+        headers: {
+          Host: host,
+          Origin: origin,
+          Cookie: cookiePair,
+          [CSRF_HEADER_NAME]: csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ prompt: 'Whitespace model fallback', model: '   ' }),
+      });
+      assert.equal(createBlankModelRes.status, 201);
+      assert.equal(createdConversations[1]?.model, 'claude-sonnet-5-5-high');
+
+      const createExplicitModelRes = await rawHttp({
+        port: localPort,
+        method: 'POST',
+        path: MOBILE_ROUTES.CONVERSATIONS,
+        headers: {
+          Host: host,
+          Origin: origin,
+          Cookie: cookiePair,
+          [CSRF_HEADER_NAME]: csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ prompt: 'Explicit model', model: 'flash_lite' }),
+      });
+      assert.equal(createExplicitModelRes.status, 201);
+      assert.equal(createdConversations[2]?.model, 'flash_lite');
+
       // Toggle read-only via Control API -> WS broadcasts bridge_settings & mutating routes return 403 READ_ONLY.
       const roEventPromise = nextWsMessage(ws);
       const roRes = await rawHttp({
@@ -623,9 +812,15 @@ describe('bridge end-to-end: Control API + Mobile HTTP/WS security + pairing + l
       });
       assert.equal(roRes.status, 200);
       const roEvent = await roEventPromise;
-      assert.deepEqual(roEvent, { type: 'bridge_settings', readOnly: true });
+      assert.deepEqual(roEvent, {
+        type: 'bridge_settings',
+        readOnly: true,
+        defaultModel: 'claude-sonnet-5-5-high',
+        defaultProjectMode: 'none',
+      });
 
       for (const reqSpec of [
+        { method: 'PATCH', path: MOBILE_ROUTES.SETTINGS, body: { defaultModel: 'pro' } },
         { method: 'POST', path: MOBILE_ROUTES.CONVERSATIONS, body: { prompt: 'blocked' } },
         { method: 'PATCH', path: '/api/conversations/conv-1', body: { title: 'blocked' } },
         { method: 'POST', path: '/api/conversations/conv-1/messages', body: { content: 'blocked' } },
@@ -700,6 +895,7 @@ describe('bridge end-to-end: Control API + Mobile HTTP/WS security + pairing + l
       const auditContent = readFileSync(join(dataDir, DATA_FILES.AUDIT_LOG), 'utf8');
       assert.ok(auditContent.includes('bridge_started'));
       assert.ok(auditContent.includes('pair_succeeded'));
+      assert.ok(auditContent.includes('bridge_settings_changed'));
       assert.ok(auditContent.includes('device_revoked'));
       assert.ok(auditContent.includes('bridge_stopped'));
       assert.equal(auditContent.includes(pairCode), false);

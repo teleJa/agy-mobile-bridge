@@ -6,6 +6,7 @@ import { IconAlert, IconGitBranch, IconRefresh } from './Icons.js';
 
 interface GitDiffTabProps {
   projectId?: string;
+  onCountChange?: (count: number) => void;
 }
 
 function getFileBadgeClass(file: GitChangedFile): string {
@@ -112,7 +113,7 @@ function FolderDiffCard({ folder }: { folder: GitFolderDiff }) {
 
 const UNASSOCIATED_PROJECT_ID = 'outside-of-project';
 
-export function GitDiffTab({ projectId }: GitDiffTabProps) {
+export function GitDiffTab({ projectId, onCountChange }: GitDiffTabProps) {
   const hasLocalProject = Boolean(projectId && projectId !== UNASSOCIATED_PROJECT_ID);
   const [data, setData] = useState<GitStatusDiff | null>(null);
   const [loading, setLoading] = useState(hasLocalProject);
@@ -123,6 +124,7 @@ export function GitDiffTab({ projectId }: GitDiffTabProps) {
       setData(null);
       setLoading(false);
       setError(null);
+      onCountChange?.(0);
       return;
     }
     setLoading(true);
@@ -130,12 +132,14 @@ export function GitDiffTab({ projectId }: GitDiffTabProps) {
     try {
       const res = await getProjectGitDiff(projectId);
       setData(res);
+      const totalFiles = res.folders.reduce((sum, f) => sum + f.files.length, 0);
+      onCountChange?.(totalFiles);
     } catch (err) {
       setError(getFriendlyErrorMessage(err));
     } finally {
       setLoading(false);
     }
-  }, [projectId]);
+  }, [projectId, onCountChange]);
 
   useEffect(() => {
     void fetchDiff();

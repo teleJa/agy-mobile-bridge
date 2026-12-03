@@ -258,14 +258,19 @@ export class MobileWsClient {
   }
 
   private readonly handleOnline = (): void => {
-    if (!this.stopped && this.status !== 'connected') {
+    if (!this.stopped && this.status !== 'connected' && this.status !== 'connecting') {
       this.reconnectAttempt = 0;
       this.connect();
     }
   };
 
   private readonly handleVisibility = (): void => {
-    if (!this.stopped && document.visibilityState === 'visible' && this.status !== 'connected') {
+    if (
+      !this.stopped &&
+      document.visibilityState === 'visible' &&
+      this.status !== 'connected' &&
+      this.status !== 'connecting'
+    ) {
       this.reconnectAttempt = 0;
       this.connect();
     }

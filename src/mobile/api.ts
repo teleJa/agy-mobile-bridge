@@ -10,6 +10,8 @@ import type {
   CreateConversationRequest,
   GitStatusDiff,
   MobileApiResponse,
+  MobileSettingsResponse,
+  MobileUpdateSettingsRequest,
   PairExchangeRequest,
   PairExchangeResponse,
   ProjectSummary,
@@ -185,6 +187,16 @@ export async function logoutSession(): Promise<void> {
   } finally {
     setCsrfToken(null);
   }
+}
+
+export async function updateSettings(
+  req: MobileUpdateSettingsRequest,
+): Promise<MobileSettingsResponse> {
+  return requestJson<MobileSettingsResponse>(MOBILE_ROUTES.SETTINGS, {
+    method: 'PATCH',
+    body: req,
+    requireCsrf: true,
+  });
 }
 
 export async function listProjects(): Promise<ProjectSummary[]> {

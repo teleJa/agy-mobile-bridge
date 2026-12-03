@@ -9,15 +9,16 @@ import {
   getConversation,
   getFriendlyErrorMessage,
   getTranscript,
+  listArtifacts,
 } from '../api.js';
+import {
+  getConversationDisplayTitle,
+  getRunStateLabel,
+} from '../utils.js';
 import type { WsConnectionStatus } from '../ws.js';
-import { getConversationDisplayTitle, getRunStateLabel } from '../utils.js';
-import { ArtifactsTab } from './ArtifactsTab.js';
-import { ChatTab } from './ChatTab.js';
-import { GitDiffTab } from './GitDiffTab.js';
-import { IconBack, IconLock } from './Icons.js';
-
-export type DetailTabId = 'chat' | 'artifacts' | 'diff';
+import { ChatTab, type OptimisticPromptHint } from './ChatTab.js';
+import { IconLayers, IconMenu, IconPlus } from './Icons.js';
+import { WorkspaceSheet } from './WorkspaceSheet.js';
 
 export interface LiveTranscriptPatch {
   conversationId: string;
@@ -29,15 +30,19 @@ export interface LiveTranscriptPatch {
   seq: number;
 }
 
-interface ConversationDetailViewProps {
+interface ActiveChatViewProps {
   conversationId: string;
   initialConversation: ConversationSummary | null;
   projectName?: string;
+  defaultModel: string;
+  optimisticPrompt?: OptimisticPromptHint | null;
   readOnly: boolean;
   capabilities: BackendCapabilities;
   wsStatus: WsConnectionStatus;
   livePatch: LiveTranscriptPatch | null;
-  onBack: () => void;
+  onOpenDrawer: () => void;
+  onStartNewChat: () => void;
+  onReconnectWs: () => void;
   onSubscribeConversation: (conversationId: string, afterStepIndex?: number) => void;
   onUpdateSubscriptionCursor: (conversationId: string, afterStepIndex: number) => void;
   onUnsubscribeConversation: (conversationId: string) => void;
@@ -64,21 +69,24 @@ function mergeTranscriptEntries(
   return Array.from(map.values()).sort((a, b) => a.stepIndex - b.stepIndex);
 }
 
-export function ConversationDetailView({
+export function ActiveChatView({
   conversationId,
   initialConversation,
   projectName,
+  defaultModel,
+  optimisticPrompt,
   readOnly,
   capabilities,
   wsStatus,
   livePatch,
-  onBack,
+  onOpenDrawer,
+  onStartNewChat,
+  onReconnectWs,
   onSubscribeConversation,
   onUpdateSubscriptionCursor,
   onUnsubscribeConversation,
   onConversationUpdated,
-}: ConversationDetailViewProps) {
-  const [activeTab, setActiveTab] = useState<DetailTabId>('chat');
+}: ActiveChatViewProps) {
   const [conversation, setConversation] = useState<ConversationSummary | null>(initialConversation);
   const [entries, setEntries] = useState<TranscriptEntry[]>([]);
   const [runState, setRunState] = useState<ConversationRunState>(
@@ -89,6 +97,10 @@ export function ConversationDetailView({
   const [loading, setLoading] = useState(true);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const [workspaceOpen, setWorkspaceOpen] = useState(false);
+  const [artifactsCount, setArtifactsCount] = useState<number | null>(null);
+  const [diffFilesCount, setDiffFilesCount] = useState<number | null>(null);
 
   const lastPatchSeqRef = useRef(0);
   const maxStepRef = useRef<number | undefined>(undefined);
@@ -130,7 +142,9 @@ export function ConversationDetailView({
   }, [conversationId, onConversationUpdated, onSubscribeConversation]);
 
   useEffect(() => {
-    setActiveTab('chat');
+    setWorkspaceOpen(false);
+    setArtifactsCount(null);
+    setDiffFilesCount(null);
     setEntries([]);
     setHasMore(false);
     setNextCursor(undefined);
@@ -141,6 +155,51 @@ export function ConversationDetailView({
       onUnsubscribeConversation(conversationId);
     };
   }, [conversationId, loadInitialTranscript, onUnsubscribeConversation]);
+
+  // Lightweight background artifact count prefetch for top-right workspace badge
+  useEffect(() => {
+    if (!capabilities.readArtifacts) return;
+    let cancelled = false;
+    void listArtifacts(conversationId)
+      .then((items) => {
+        if (!cancelled) {
+          setArtifactsCount(items.length);
+        }
+      })
+      .catch(() => {
+        // non-blocking badge prefetch
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [conversationId, capabilities.readArtifacts]);
+
+  // Short catch-up poll right after creating a brand-new conversation if transcript hasn't flushed yet
+  useEffect(() => {
+    if (!optimisticPrompt || optimisticPrompt.conversationId !== conversationId) return;
+    if (entries.length > 0) return;
+
+    const timer = window.setTimeout(() => {
+      void getTranscript(conversationId, { limit: 50 })
+        .then((page) => {
+          if (page.entries.length > 0) {
+            const sorted = [...page.entries].sort((a, b) => a.stepIndex - b.stepIndex);
+            setEntries(sorted);
+            const maxStep = sorted[sorted.length - 1]?.stepIndex;
+            if (maxStep !== undefined) {
+              maxStepRef.current = maxStep;
+              onUpdateSubscriptionCursor(conversationId, maxStep);
+            }
+          }
+          setRunState(page.runState);
+        })
+        .catch(() => {
+          // WS stream remains primary
+        });
+    }, 900);
+
+    return () => window.clearTimeout(timer);
+  }, [conversationId, optimisticPrompt, entries.length, onUpdateSubscriptionCursor]);
 
   // Apply live WS transcript / conversation_state updates
   useEffect(() => {
@@ -231,121 +290,127 @@ export function ConversationDetailView({
     ? getConversationDisplayTitle(conversation)
     : `对话 #${conversationId.slice(0, 8)}`;
 
-  const resolvedProjectName = conversation?.projectName || projectName;
-  const runTone =
-    runState === 'RUN_STATE_RUNNING'
-      ? 'running'
-      : runState === 'RUN_STATE_CANCELLING'
-        ? 'warn'
-        : 'idle';
+  const resolvedProjectName = conversation?.projectName || projectName || '未归属项目';
+  const isRunning = runState === 'RUN_STATE_RUNNING';
+  const isCancelling = runState === 'RUN_STATE_CANCELLING';
+  const badgeCount =
+    (artifactsCount && artifactsCount > 0 ? artifactsCount : 0) ||
+    (diffFilesCount && diffFilesCount > 0 ? diffFilesCount : 0);
 
   return (
-    <div className="app-shell">
-      <header className="detail-header">
-        <div className="detail-header-inner">
-          <div className="detail-top-row">
-            <button
-              type="button"
-              className="icon-btn"
-              onClick={onBack}
-              aria-label="返回对话列表"
+    <div className="screen-view" data-view="active-chat">
+      <header className="topbar">
+        <button
+          type="button"
+          className="icon-btn"
+          onClick={onOpenDrawer}
+          aria-label="打开历史对话"
+          title="历史对话"
+        >
+          <IconMenu size={20} />
+        </button>
+
+        <div className="chat-top-center">
+          <h1 className="chat-top-title" title={displayTitle}>
+            {displayTitle}
+          </h1>
+          <div className="chat-top-sub">
+            <span className="chat-top-sub-text">{resolvedProjectName}</span>
+            <span aria-hidden="true">·</span>
+            <span
+              className={`chat-top-status ${isRunning ? 'running' : isCancelling ? 'warn' : ''}`}
             >
-              <IconBack size={20} />
-            </button>
-
-            <div className="detail-title-group">
-              <h1 className="detail-title" title={displayTitle}>
-                {displayTitle}
-              </h1>
-              {resolvedProjectName && (
-                <div className="detail-subtitle">{resolvedProjectName}</div>
-              )}
-            </div>
-
-            <div className="detail-badges">
-              {readOnly && (
-                <span className="readonly-icon-pill" title="只读监控模式" aria-label="只读监控模式">
-                  <IconLock size={12} />
-                </span>
-              )}
-              <span className={`run-badge run-badge-${runTone}`}>
-                {runState === 'RUN_STATE_RUNNING' && (
-                  <span className="pulse-dot" aria-hidden="true" />
-                )}
-                <span>{getRunStateLabel(runState)}</span>
-              </span>
               <span
-                className={`status-dot dot-${wsStatus === 'connected' ? 'ok' : wsStatus === 'offline' ? 'muted' : 'warn'}`}
-                title={
-                  wsStatus === 'connected'
-                    ? '实时连接'
-                    : wsStatus === 'offline'
-                      ? '离线'
-                      : '重连中'
-                }
-                aria-label={
-                  wsStatus === 'connected'
-                    ? '实时连接'
-                    : wsStatus === 'offline'
-                      ? '离线'
-                      : '重连中'
-                }
+                className={`live-dot-sm ${
+                  isRunning ? 'is-running' : isCancelling ? 'is-warn' : 'is-idle'
+                }`}
+                aria-hidden="true"
               />
-            </div>
+              <span>{getRunStateLabel(runState)}</span>
+            </span>
+            {readOnly && <span className="chat-top-readonly">只读</span>}
           </div>
+        </div>
 
-          <div className="detail-tabs" role="tablist" aria-label="对话视图切换">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === 'chat'}
-              className={`detail-tab ${activeTab === 'chat' ? 'active' : ''}`}
-              onClick={() => setActiveTab('chat')}
-            >
-              对话
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === 'artifacts'}
-              className={`detail-tab ${activeTab === 'artifacts' ? 'active' : ''}`}
-              onClick={() => setActiveTab('artifacts')}
-            >
-              产出物
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === 'diff'}
-              className={`detail-tab ${activeTab === 'diff' ? 'active' : ''}`}
-              onClick={() => setActiveTab('diff')}
-            >
-              Git Diff
-            </button>
-          </div>
+        <div className="chat-top-right">
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={() => setWorkspaceOpen(true)}
+            aria-label="查看产出物与 Git Diff"
+            title="产出物与 Git Diff"
+          >
+            <IconLayers size={19} />
+            {badgeCount > 0 && (
+              <span className="icon-badge" aria-label={`${badgeCount} 项工作区产物`}>
+                {badgeCount > 99 ? '99+' : badgeCount}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={onStartNewChat}
+            aria-label="新建对话"
+            title="新建对话"
+          >
+            <IconPlus size={20} />
+          </button>
         </div>
       </header>
 
-      {activeTab === 'chat' && (
-        <ChatTab
-          conversationId={conversationId}
-          entries={entries}
-          runState={runState}
-          loading={loading}
-          loadingOlder={loadingOlder}
-          hasMore={hasMore}
-          error={error}
-          readOnly={readOnly}
-          capabilities={capabilities}
-          onLoadOlder={() => void handleLoadOlder()}
-          onRetryLoad={() => void loadInitialTranscript()}
-          onMessageSent={handleMessageSent}
-        />
+      {wsStatus !== 'connected' && (
+        <div className="ws-reconnect-strip" role="status">
+          <span
+            className={`live-dot-sm ${wsStatus === 'offline' ? 'is-danger' : 'is-warn'}`}
+            aria-hidden="true"
+          />
+          <span className="ws-reconnect-text">
+            {wsStatus === 'offline' ? '实时连接已断开' : '正在重连桌面端…'}
+          </span>
+          {wsStatus === 'offline' && (
+            <button
+              type="button"
+              className="ws-reconnect-btn"
+              onClick={onReconnectWs}
+            >
+              重新连接
+            </button>
+          )}
+        </div>
       )}
 
-      {activeTab === 'artifacts' && <ArtifactsTab conversationId={conversationId} />}
+      <ChatTab
+        conversationId={conversationId}
+        entries={entries}
+        runState={runState}
+        projectName={resolvedProjectName}
+        defaultModel={defaultModel}
+        optimisticPrompt={optimisticPrompt}
+        loading={loading}
+        loadingOlder={loadingOlder}
+        hasMore={hasMore}
+        error={error}
+        readOnly={readOnly}
+        capabilities={capabilities}
+        onLoadOlder={() => void handleLoadOlder()}
+        onRetryLoad={() => void loadInitialTranscript()}
+        onMessageSent={handleMessageSent}
+      />
 
-      {activeTab === 'diff' && <GitDiffTab projectId={conversation?.projectId} />}
+      <WorkspaceSheet
+        open={workspaceOpen}
+        conversationId={conversationId}
+        projectId={conversation?.projectId}
+        projectName={resolvedProjectName}
+        capabilities={capabilities}
+        artifactsCount={artifactsCount}
+        diffFilesCount={diffFilesCount}
+        onArtifactsCountChange={setArtifactsCount}
+        onDiffFilesCountChange={setDiffFilesCount}
+        onClose={() => setWorkspaceOpen(false)}
+      />
     </div>
   );
 }

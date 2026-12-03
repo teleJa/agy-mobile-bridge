@@ -1,3 +1,81 @@
+import { DEFAULT_MODEL_ID, MODEL_CATALOG } from '../shared/protocol.js';
+import type { ModelOption } from '../shared/types.js';
+
+export type ThemeMode = 'auto' | 'dark' | 'light';
+
+export const UNASSOCIATED_PROJECT_ID = 'outside-of-project';
+
+const MODEL_SHORT_LABELS: Record<string, string> = {
+  pro: 'Pro',
+  flash: 'Flash',
+  flash_lite: 'Flash Lite',
+  'claude-sonnet-5-5-high': 'Sonnet 5.5',
+  'claude-opus-5-5-high': 'Opus 5.5',
+  'gemini-4-neon-high': 'Gemini 4 Neon',
+  'gemini-4-neon-xhigh': 'Gemini 4 XHigh',
+};
+
+export function isRealProjectId(projectId?: string | null): boolean {
+  return Boolean(projectId && projectId.trim() && projectId !== UNASSOCIATED_PROJECT_ID);
+}
+
+export function getModelOption(id?: string | null): ModelOption | undefined {
+  const key = id?.trim();
+  if (!key) return undefined;
+  return (MODEL_CATALOG as readonly ModelOption[]).find((m) => m.id === key);
+}
+
+export function getModelShortLabel(id?: string | null): string {
+  const key = id?.trim() || DEFAULT_MODEL_ID;
+  if (MODEL_SHORT_LABELS[key]) {
+    return MODEL_SHORT_LABELS[key];
+  }
+  const found = getModelOption(key);
+  if (found) return found.label;
+  return key;
+}
+
+export function getModelDisplayLabel(id?: string | null): string {
+  const key = id?.trim() || DEFAULT_MODEL_ID;
+  const found = getModelOption(key);
+  if (found) return found.label;
+  return key;
+}
+
+export function isSameLocalDay(iso?: string | null): boolean {
+  if (!iso) return false;
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return false;
+  const d = new Date(ts);
+  const now = new Date();
+  return (
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate()
+  );
+}
+
+export function getConversationTimeGroup(conv: {
+  runState: string;
+  updateTime?: string;
+  createTime?: string;
+}): 'running' | 'today' | 'earlier' {
+  if (conv.runState === 'RUN_STATE_RUNNING' || conv.runState === 'RUN_STATE_CANCELLING') {
+    return 'running';
+  }
+  if (isSameLocalDay(conv.updateTime || conv.createTime)) {
+    return 'today';
+  }
+  return 'earlier';
+}
+
+export function getHostDisplayLabel(): string {
+  if (typeof window !== 'undefined' && window.location?.host) {
+    return window.location.host;
+  }
+  return '桌面 Antigravity';
+}
+
 /**
  * Pure frontend helpers: UA device naming, pairing hash parsing, formatting,
  * clipboard copying, and strict URL protocol validation.

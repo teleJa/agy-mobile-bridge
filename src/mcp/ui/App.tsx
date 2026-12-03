@@ -4,8 +4,16 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { MCP_TOOLS } from '../../shared/protocol.js';
-import type { BridgeStatus, DeviceRecord } from '../../shared/types.js';
+import {
+  DEFAULT_MODEL_ID,
+  MCP_TOOLS,
+  MODEL_CATALOG,
+} from '../../shared/protocol.js';
+import type {
+  BridgeStatus,
+  ControlSetDefaultModelRequest,
+  DeviceRecord,
+} from '../../shared/types.js';
 
 interface ToolStructuredResponse {
   ok?: boolean;
@@ -20,6 +28,9 @@ interface MockHandlers {
   stop?: () => Promise<ToolStructuredResponse> | ToolStructuredResponse;
   regenerateQr?: () => Promise<ToolStructuredResponse> | ToolStructuredResponse;
   setReadOnly?: (readOnly: boolean) => Promise<ToolStructuredResponse> | ToolStructuredResponse;
+  setDefaultModel?: (
+    params: ControlSetDefaultModelRequest,
+  ) => Promise<ToolStructuredResponse> | ToolStructuredResponse;
   revokeDevice?: (params: {
     deviceId?: string;
     all?: boolean;
@@ -189,6 +200,30 @@ export function PanelApp() {
           const ro = Boolean(args.readOnly);
           if (handlers?.setReadOnly) return await handlers.setReadOnly(ro);
           setStatus((prev) => (prev ? { ...prev, readOnly: ro } : prev));
+          return null;
+        }
+        if (name === MCP_TOOLS.SET_DEFAULT_MODEL) {
+          const params: ControlSetDefaultModelRequest = {};
+          if (typeof args.defaultModel === 'string') {
+            params.defaultModel = args.defaultModel;
+          }
+          if (args.defaultProjectMode === 'remember_last' || args.defaultProjectMode === 'none') {
+            params.defaultProjectMode = args.defaultProjectMode;
+          }
+          if (handlers?.setDefaultModel) return await handlers.setDefaultModel(params);
+          setStatus((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  ...(params.defaultModel !== undefined
+                    ? { defaultModel: params.defaultModel }
+                    : {}),
+                  ...(params.defaultProjectMode !== undefined
+                    ? { defaultProjectMode: params.defaultProjectMode }
+                    : {}),
+                }
+              : prev,
+          );
           return null;
         }
         if (name === MCP_TOOLS.REVOKE_DEVICE) {
@@ -386,6 +421,21 @@ export function PanelApp() {
   const qrInvalid = Boolean(pairing && (pairing.burned || countdown?.expired));
   const devices: DeviceRecord[] = status?.devices ?? [];
   const onlineCount = devices.filter((d) => d.connected).length;
+
+  const currentDefaultModel = status?.defaultModel?.trim() || DEFAULT_MODEL_ID;
+  const tierModels = useMemo(
+    () => MODEL_CATALOG.filter((m) => m.group === 'tier'),
+    [],
+  );
+  const specificModels = useMemo(
+    () => MODEL_CATALOG.filter((m) => m.group === 'specific'),
+    [],
+  );
+  const matchedCatalogModel = useMemo(
+    () => MODEL_CATALOG.find((m) => m.id === currentDefaultModel) ?? null,
+    [currentDefaultModel],
+  );
+  const isCustomDefaultModel = matchedCatalogModel === null;
 
   return (
     <div className="mc-shell">
@@ -634,6 +684,82 @@ export function PanelApp() {
                 <span className="mc-switch-thumb" />
               </button>
             </div>
+          </section>
+
+          {/* Default New Conversation Model */}
+          <section className="mc-card" aria-label="默认新建模型">
+            <div className="mc-setting-head">
+              <label className="mc-switch-label" htmlFor="mc-default-model-select">
+                默认新建模型
+              </label>
+              <span className="mc-model-tag" data-testid="default-model-badge">
+                {busyAction === 'default-model'
+                  ? '保存中…'
+                  : isCustomDefaultModel
+                    ? '自定义'
+                    : 'badge' in matchedCatalogModel && matchedCatalogModel.badge
+                      ? matchedCatalogModel.badge
+                      : '已指定'}
+              </span>
+            </div>
+            <div className="mc-select-wrap">
+              <select
+                id="mc-default-model-select"
+                className="mc-select"
+                value={currentDefaultModel}
+                disabled={!status || busyAction !== null}
+                aria-label="选择默认新建模型"
+                data-testid="default-model-select"
+                onChange={(e) =>
+                  void runAction('default-model', MCP_TOOLS.SET_DEFAULT_MODEL, {
+                    defaultModel: e.target.value,
+                  })
+                }
+              >
+                <optgroup label="推荐档位">
+                  {tierModels.map((model) => (
+                    <option key={model.id} value={model.id}>
+                      {model.label} · {model.badge}
+                    </option>
+                  ))}
+                </optgroup>
+                <optgroup label="桌面已启用模型">
+                  {specificModels.map((model) => (
+                    <option key={model.id} value={model.id}>
+                      {model.label}
+                    </option>
+                  ))}
+                </optgroup>
+                {isCustomDefaultModel && (
+                  <optgroup label="自定义模型">
+                    <option value={currentDefaultModel}>
+                      自定义 · {currentDefaultModel}
+                    </option>
+                  </optgroup>
+                )}
+              </select>
+              <svg
+                className="mc-select-chevron"
+                viewBox="0 0 16 16"
+                width="14"
+                height="14"
+                aria-hidden="true"
+              >
+                <path
+                  d="M4.25 6.25L8 10l3.75-3.75"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.6"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </div>
+            <p className="mc-model-desc">
+              {matchedCatalogModel
+                ? `${matchedCatalogModel.description} · 修改后实时同步至手机端。`
+                : '手机端新建对话时默认使用该自定义模型 ID，修改后实时同步。'}
+            </p>
           </section>
 
           {/* Paired Devices */}

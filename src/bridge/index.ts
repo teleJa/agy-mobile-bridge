@@ -4,6 +4,8 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   DATA_FILES,
+  DEFAULT_MODEL_ID,
+  DEFAULT_PROJECT_MODE,
   DEFAULT_TAILSCALE_HTTPS_PORT,
   PLUGIN_NAME,
   SIDECAR_ID,
@@ -13,9 +15,13 @@ import type {
   BridgeState,
   BridgeStatus,
   ControlRevokeDeviceRequest,
+  ControlSetDefaultModelRequest,
   ControlStartRequest,
   ControlStopRequest,
+  DefaultProjectMode,
   DeviceRecord,
+  MobileSettingsResponse,
+  MobileUpdateSettingsRequest,
   TransportInfo,
   TransportMode,
 } from '../shared/types.js';
@@ -33,6 +39,12 @@ import {
 } from './control-api.js';
 import { MobileHttpServer } from './http-server.js';
 import {
+  parseSettingsUpdate,
+  SettingsValidationError,
+  validateDefaultProjectMode,
+  validateModelId,
+} from './settings.js';
+import {
   detectTailscale,
   isLoopbackTransportAllowed,
   LoopbackTestTransport,
@@ -47,6 +59,8 @@ const TAILSCALE_DETECT_CACHE_MS = 5_000;
 interface PersistedSettings {
   version: 1;
   readOnly: boolean;
+  defaultModel: string;
+  defaultProjectMode: DefaultProjectMode;
 }
 
 export function resolveBridgeDataDir(
@@ -91,6 +105,8 @@ export class BridgeController implements BridgeControlHandler {
   private state: BridgeState = 'stopped';
   private startedAt: string | null = null;
   private readOnly = false;
+  private defaultModel: string = DEFAULT_MODEL_ID;
+  private defaultProjectMode: DefaultProjectMode = DEFAULT_PROJECT_MODE;
   private lastError: string | null = null;
 
   private httpServer: MobileHttpServer | null = null;
@@ -137,8 +153,16 @@ export class BridgeController implements BridgeControlHandler {
       if (typeof parsed.readOnly === 'boolean') {
         this.readOnly = parsed.readOnly;
       }
+      const validModel = validateModelId(parsed.defaultModel);
+      if (validModel) {
+        this.defaultModel = validModel;
+      }
+      const validProjectMode = validateDefaultProjectMode(parsed.defaultProjectMode);
+      if (validProjectMode) {
+        this.defaultProjectMode = validProjectMode;
+      }
     } catch {
-      // Fall back to default readOnly = false if corrupted.
+      // Fall back to defaults if corrupted.
     }
   }
 
@@ -146,8 +170,18 @@ export class BridgeController implements BridgeControlHandler {
     const payload: PersistedSettings = {
       version: 1,
       readOnly: this.readOnly,
+      defaultModel: this.defaultModel,
+      defaultProjectMode: this.defaultProjectMode,
     };
     atomicWritePrivateFile(this.settingsPath, JSON.stringify(payload, null, 2));
+  }
+
+  private getBridgeSettingsSnapshot(): MobileSettingsResponse {
+    return {
+      readOnly: this.readOnly,
+      defaultModel: this.defaultModel,
+      defaultProjectMode: this.defaultProjectMode,
+    };
   }
 
   private runSerialized<T>(fn: () => Promise<T>): Promise<T> {
@@ -190,6 +224,8 @@ export class BridgeController implements BridgeControlHandler {
       pid: process.pid,
       startedAt: this.startedAt,
       readOnly: this.readOnly,
+      defaultModel: this.defaultModel,
+      defaultProjectMode: this.defaultProjectMode,
       transport: this.transportInfo,
       pairing: this.state === 'running' ? this.auth.getCurrentPairingQr() : null,
       devices: this.auth.listDevices(connectedCounts),
@@ -228,7 +264,7 @@ export class BridgeController implements BridgeControlHandler {
           if (typeof params.readOnly === 'boolean' && params.readOnly !== this.readOnly) {
             this.readOnly = params.readOnly;
             this.saveSettings();
-            this.httpServer?.broadcastBridgeSettings(this.readOnly);
+            this.httpServer?.broadcastBridgeSettings(this.getBridgeSettingsSnapshot());
             this.audit.log('read_only_changed', { readOnly: this.readOnly });
           }
           return this.buildStatusSnapshot(await this.getTailscaleDetection(false));
@@ -249,6 +285,9 @@ export class BridgeController implements BridgeControlHandler {
         auth: this.auth,
         getTransport: () => this.transportInfo,
         isReadOnly: () => this.readOnly,
+        getDefaultModel: () => this.defaultModel,
+        getDefaultProjectMode: () => this.defaultProjectMode,
+        onUpdateSettings: (patch, ctx) => this.updateSettingsFromMobile(patch, ctx.deviceId),
         dataDir: this.dataDir,
         mobileUiDir: this.mobileUiDir,
         heartbeatIntervalMs: this.heartbeatIntervalMs,
@@ -378,9 +417,66 @@ export class BridgeController implements BridgeControlHandler {
     return this.runSerialized(async () => {
       this.readOnly = readOnly;
       this.saveSettings();
-      this.httpServer?.broadcastBridgeSettings(readOnly);
+      this.httpServer?.broadcastBridgeSettings(this.getBridgeSettingsSnapshot());
       this.audit.log('read_only_changed', { readOnly });
       return this.buildStatusSnapshot(await this.getTailscaleDetection(false));
+    });
+  }
+
+  async setDefaultModel(params: ControlSetDefaultModelRequest): Promise<BridgeStatus> {
+    const parsed = parseSettingsUpdate(params as Record<string, unknown>);
+    if (!parsed.ok) {
+      throw new SettingsValidationError(parsed.error);
+    }
+    return this.runSerialized(async () => {
+      if (parsed.data.defaultModel !== undefined) {
+        this.defaultModel = parsed.data.defaultModel;
+      }
+      if (parsed.data.defaultProjectMode !== undefined) {
+        this.defaultProjectMode = parsed.data.defaultProjectMode;
+      }
+      this.saveSettings();
+      const snapshot = this.getBridgeSettingsSnapshot();
+      this.httpServer?.broadcastBridgeSettings(snapshot);
+      this.audit.log('bridge_settings_changed', {
+        source: 'desktop',
+        defaultModel: this.defaultModel,
+        defaultProjectMode: this.defaultProjectMode,
+      });
+      return this.buildStatusSnapshot(await this.getTailscaleDetection(false));
+    });
+  }
+
+  async updateSettingsFromMobile(
+    params: MobileUpdateSettingsRequest,
+    deviceId: string,
+  ): Promise<MobileSettingsResponse> {
+    const parsed = parseSettingsUpdate(params as Record<string, unknown>);
+    if (!parsed.ok) {
+      throw new SettingsValidationError(parsed.error);
+    }
+    return this.runSerialized(async () => {
+      if (this.readOnly) {
+        const err = new Error('Bridge is in read-only mode') as Error & { code: string };
+        err.code = 'READ_ONLY';
+        throw err;
+      }
+      if (parsed.data.defaultModel !== undefined) {
+        this.defaultModel = parsed.data.defaultModel;
+      }
+      if (parsed.data.defaultProjectMode !== undefined) {
+        this.defaultProjectMode = parsed.data.defaultProjectMode;
+      }
+      this.saveSettings();
+      const snapshot = this.getBridgeSettingsSnapshot();
+      this.httpServer?.broadcastBridgeSettings(snapshot);
+      this.audit.log('bridge_settings_changed', {
+        source: 'mobile',
+        deviceId,
+        defaultModel: this.defaultModel,
+        defaultProjectMode: this.defaultProjectMode,
+      });
+      return snapshot;
     });
   }
 

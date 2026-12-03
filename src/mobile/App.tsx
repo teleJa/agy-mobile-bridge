@@ -1,8 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { MOBILE_ROUTES } from '../shared/protocol.js';
+import {
+  DEFAULT_MODEL_ID,
+  DEFAULT_PROJECT_MODE,
+  MOBILE_ROUTES,
+} from '../shared/protocol.js';
 import type {
   BackendCapabilities,
   ConversationSummary,
+  DefaultProjectMode,
   DeviceRecord,
   PairExchangeResponse,
   ProjectSummary,
@@ -17,18 +22,27 @@ import {
   logoutSession,
   setCsrfToken,
   setUnauthorizedHandler,
+  updateSettings,
 } from './api.js';
 import { getInitialPairBootstrap } from './bootstrap.js';
-import { parsePairCodeFromHash } from './utils.js';
 import {
-  ConversationDetailView,
+  ActiveChatView,
   type LiveTranscriptPatch,
-} from './components/ConversationDetailView.js';
-import {
-  ConversationListView,
-  type ThemeMode,
-} from './components/ConversationListView.js';
+} from './components/ActiveChatView.js';
+import type { OptimisticPromptHint } from './components/ChatTab.js';
+import { HistoryDrawer } from './components/HistoryDrawer.js';
+import { LogoutConfirmModal } from './components/LogoutConfirmModal.js';
+import { ModelPickerSheet } from './components/ModelPickerSheet.js';
+import { NewChatView } from './components/NewChatView.js';
 import { PairScreen, type UnpairedNoticeKind } from './components/PairScreen.js';
+import { ProjectPickerSheet } from './components/ProjectPickerSheet.js';
+import { SettingsSheet } from './components/SettingsSheet.js';
+import {
+  getModelShortLabel,
+  isRealProjectId,
+  parsePairCodeFromHash,
+  type ThemeMode,
+} from './utils.js';
 import { MobileWsClient, type WsConnectionStatus } from './ws.js';
 
 type RouteState =
@@ -36,15 +50,20 @@ type RouteState =
   | { kind: 'home' }
   | { kind: 'conversation'; id: string };
 
+type ActiveOverlay = null | 'drawer' | 'model' | 'project' | 'settings' | 'logout';
+
 interface SessionState {
   device: DeviceRecord;
   /** Stored ONLY in React/module memory; never in localStorage or sessionStorage. */
   csrfToken: string;
   readOnly: boolean;
+  defaultModel: string;
+  defaultProjectMode: DefaultProjectMode;
   capabilities: BackendCapabilities;
 }
 
 const THEME_STORAGE_KEY = 'agy_mobile_theme';
+const LAST_PROJECT_STORAGE_KEY = 'agy_mobile_last_project_id';
 
 function parseRoute(pathname: string): RouteState {
   if (pathname === MOBILE_ROUTES.PAIR_PAGE) {
@@ -73,6 +92,30 @@ function loadThemePreference(): ThemeMode {
   return 'auto';
 }
 
+function loadLastProjectId(): string {
+  try {
+    const saved = window.localStorage.getItem(LAST_PROJECT_STORAGE_KEY);
+    if (saved && isRealProjectId(saved)) {
+      return saved;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return '';
+}
+
+function saveLastProjectId(projectId: string): void {
+  try {
+    if (isRealProjectId(projectId)) {
+      window.localStorage.setItem(LAST_PROJECT_STORAGE_KEY, projectId);
+    } else {
+      window.localStorage.removeItem(LAST_PROJECT_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
 function applyThemeToDocument(mode: ThemeMode): void {
   const root = document.documentElement;
   if (mode === 'auto') {
@@ -85,7 +128,7 @@ function applyThemeToDocument(mode: ThemeMode): void {
     typeof window.matchMedia === 'function' &&
     window.matchMedia('(prefers-color-scheme: dark)').matches;
   const effectiveDark = mode === 'dark' || (mode === 'auto' && prefersDark);
-  const color = effectiveDark ? '#0b0e14' : '#f5f7fb';
+  const color = effectiveDark ? '#0b0e14' : '#f8fafc';
 
   const metas = document.querySelectorAll('meta[name="theme-color"]');
   metas.forEach((meta) => {
@@ -117,15 +160,48 @@ export function App() {
 
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
-  const [selectedProjectId, setSelectedProjectId] = useState('');
+  const [drawerFilterProjectId, setDrawerFilterProjectId] = useState('');
   const [nextPageToken, setNextPageToken] = useState<string | undefined>(undefined);
   const [listLoading, setListLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
 
+  // Zero-modal New Chat draft preferences
+  const [draftModelOverride, setDraftModelOverride] = useState<string | null>(null);
+  const [draftProjectId, setDraftProjectId] = useState<string>(loadLastProjectId);
+  const [optimisticPrompt, setOptimisticPrompt] = useState<OptimisticPromptHint | null>(null);
+
+  // Overlays & settings persistence state
+  const [overlay, setOverlay] = useState<ActiveOverlay>(null);
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [settingsError, setSettingsError] = useState<string | null>(null);
+
+  // Lightweight floating toast
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
   const [livePatch, setLivePatch] = useState<LiveTranscriptPatch | null>(null);
   const patchSeqRef = useRef(0);
   const wsRef = useRef<MobileWsClient | null>(null);
+
+  const showToast = useCallback((message: string) => {
+    setToastMessage(message);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToastMessage(null);
+      toastTimerRef.current = null;
+    }, 2400);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
 
   // Apply theme to <html>
   useEffect(() => {
@@ -156,6 +232,7 @@ export function App() {
     const onPopState = () => {
       if (!consumePairHashIfPresent()) {
         setRoute(parseRoute(window.location.pathname));
+        setOverlay(null);
       }
     };
     const onHashChange = () => {
@@ -186,6 +263,7 @@ export function App() {
       wsRef.current?.stop();
       setCsrfToken(null);
       setSession(null);
+      setOverlay(null);
       setAuthStatus('unpaired');
       setWsStatus('offline');
       setUnpairedNotice({ kind, message });
@@ -210,13 +288,23 @@ export function App() {
 
   const handleAuthenticated = useCallback(
     (data: PairExchangeResponse | SessionMeResponse, replaceToHome: boolean) => {
+      const nextDefaultModel = data.defaultModel?.trim() || DEFAULT_MODEL_ID;
+      const nextProjectMode: DefaultProjectMode =
+        data.defaultProjectMode === 'none' || data.defaultProjectMode === 'remember_last'
+          ? data.defaultProjectMode
+          : DEFAULT_PROJECT_MODE;
+
       setCsrfToken(data.csrfToken);
       setSession({
         device: data.device,
         csrfToken: data.csrfToken,
         readOnly: data.readOnly,
+        defaultModel: nextDefaultModel,
+        defaultProjectMode: nextProjectMode,
         capabilities: data.capabilities,
       });
+      setDraftProjectId(nextProjectMode === 'none' ? '' : loadLastProjectId());
+      setDraftModelOverride(null);
       setUnpairedNotice({ kind: null });
       setAuthStatus('authenticated');
       if (replaceToHome) {
@@ -248,7 +336,7 @@ export function App() {
   const refreshHomeData = useCallback(
     async (projectIdOverride?: string) => {
       const targetProject =
-        projectIdOverride !== undefined ? projectIdOverride : selectedProjectId;
+        projectIdOverride !== undefined ? projectIdOverride : drawerFilterProjectId;
       setListLoading(true);
       setListError(null);
       try {
@@ -268,7 +356,7 @@ export function App() {
         setListLoading(false);
       }
     },
-    [selectedProjectId],
+    [drawerFilterProjectId],
   );
 
   useEffect(() => {
@@ -276,20 +364,26 @@ export function App() {
     void refreshHomeData();
   }, [authStatus, refreshHomeData]);
 
-  const handleSelectProject = useCallback(
-    (projectId: string) => {
-      setSelectedProjectId(projectId);
-      setNextPageToken(undefined);
-    },
-    [],
-  );
+  // Keep draftProjectId valid if a previously saved project no longer exists
+  useEffect(() => {
+    if (!draftProjectId || projects.length === 0) return;
+    const exists = projects.some((p) => p.id === draftProjectId);
+    if (!exists) {
+      setDraftProjectId('');
+    }
+  }, [draftProjectId, projects]);
+
+  const handleSelectDrawerFilterProject = useCallback((projectId: string) => {
+    setDrawerFilterProjectId(projectId);
+    setNextPageToken(undefined);
+  }, []);
 
   const handleLoadMore = useCallback(async () => {
     if (!nextPageToken || loadingMore) return;
     setLoadingMore(true);
     try {
       const page = await listConversations({
-        projectId: selectedProjectId || undefined,
+        projectId: drawerFilterProjectId || undefined,
         pageSize: 40,
         pageToken: nextPageToken,
       });
@@ -309,9 +403,9 @@ export function App() {
     } finally {
       setLoadingMore(false);
     }
-  }, [loadingMore, nextPageToken, selectedProjectId]);
+  }, [loadingMore, nextPageToken, drawerFilterProjectId]);
 
-  // Handle incoming WS events
+  // Handle incoming WS events — including live defaultModel & defaultProjectMode sync
   const handleWsEvent = useCallback((evt: WsServerEvent) => {
     switch (evt.type) {
       case 'hello':
@@ -320,14 +414,37 @@ export function App() {
             ? {
                 ...prev,
                 readOnly: evt.readOnly,
+                defaultModel: evt.defaultModel?.trim() || prev.defaultModel,
+                defaultProjectMode:
+                  evt.defaultProjectMode === 'none' || evt.defaultProjectMode === 'remember_last'
+                    ? evt.defaultProjectMode
+                    : prev.defaultProjectMode,
                 capabilities: evt.capabilities,
               }
             : prev,
         );
+        if (evt.defaultProjectMode === 'none') {
+          setDraftProjectId('');
+        }
         break;
 
       case 'bridge_settings':
-        setSession((prev) => (prev ? { ...prev, readOnly: evt.readOnly } : prev));
+        setSession((prev) =>
+          prev
+            ? {
+                ...prev,
+                readOnly: evt.readOnly,
+                defaultModel: evt.defaultModel?.trim() || prev.defaultModel,
+                defaultProjectMode:
+                  evt.defaultProjectMode === 'none' || evt.defaultProjectMode === 'remember_last'
+                    ? evt.defaultProjectMode
+                    : prev.defaultProjectMode,
+              }
+            : prev,
+        );
+        if (evt.defaultProjectMode === 'none') {
+          setDraftProjectId('');
+        }
         break;
 
       case 'transcript_entries':
@@ -438,17 +555,141 @@ export function App() {
 
   const handleOpenConversation = useCallback(
     (conv: ConversationSummary) => {
+      setOverlay(null);
+      setOptimisticPrompt(null);
       navigate(`/c/${encodeURIComponent(conv.id)}`);
     },
     [navigate],
   );
 
+  const handleStartNewChat = useCallback(() => {
+    setDraftModelOverride(null);
+    setOptimisticPrompt(null);
+    if (session?.defaultProjectMode === 'none') {
+      setDraftProjectId('');
+    } else {
+      const saved = loadLastProjectId();
+      if (saved && projects.some((p) => p.id === saved)) {
+        setDraftProjectId(saved);
+      }
+    }
+    setOverlay(null);
+    navigate('/');
+  }, [navigate, projects, session?.defaultProjectMode]);
+
   const handleCreatedConversation = useCallback(
-    (conv: ConversationSummary) => {
+    (conv: ConversationSummary, meta: { prompt: string; model: string }) => {
+      if (session?.defaultProjectMode === 'remember_last') {
+        saveLastProjectId(draftProjectId);
+      }
       setConversations((prev) => [conv, ...prev.filter((c) => c.id !== conv.id)]);
+      setOptimisticPrompt({
+        conversationId: conv.id,
+        prompt: meta.prompt,
+        model: meta.model,
+        createdAt: new Date().toISOString(),
+      });
+      setDraftModelOverride(null);
       navigate(`/c/${encodeURIComponent(conv.id)}`);
     },
-    [navigate],
+    [draftProjectId, navigate, session?.defaultProjectMode],
+  );
+
+  const handleSelectDraftModel = useCallback(
+    (modelId: string) => {
+      const defaultId = session?.defaultModel || DEFAULT_MODEL_ID;
+      setDraftModelOverride(modelId === defaultId ? null : modelId);
+      setOverlay(null);
+      const suffix = modelId === defaultId ? '（默认）' : '（仅本次生效）';
+      showToast(`已切换模型：${getModelShortLabel(modelId)}${suffix}`);
+    },
+    [session?.defaultModel, showToast],
+  );
+
+  const handleSelectDraftProject = useCallback(
+    (projectId: string) => {
+      setDraftProjectId(projectId);
+      if (session?.defaultProjectMode === 'remember_last') {
+        saveLastProjectId(projectId);
+      }
+      setOverlay(null);
+      const name = projectId
+        ? projects.find((p) => p.id === projectId)?.name || projectId
+        : '未归属项目';
+      showToast(`已切换项目：${name}`);
+    },
+    [projects, session?.defaultProjectMode, showToast],
+  );
+
+  const handleSetDefaultModel = useCallback(
+    async (modelId: string): Promise<boolean> => {
+      if (!session || session.readOnly || savingSettings) return false;
+      setSavingSettings(true);
+      setSettingsError(null);
+      try {
+        const updated = await updateSettings({ defaultModel: modelId });
+        setSession((prev) =>
+          prev
+            ? {
+                ...prev,
+                readOnly: updated.readOnly,
+                defaultModel: updated.defaultModel,
+                defaultProjectMode: updated.defaultProjectMode,
+              }
+            : prev,
+        );
+        setDraftModelOverride(null);
+        showToast(`默认模型已设为 ${getModelShortLabel(updated.defaultModel)} 并同步至桌面`);
+        return true;
+      } catch (err) {
+        setSettingsError(getFriendlyErrorMessage(err));
+        return false;
+      } finally {
+        setSavingSettings(false);
+      }
+    },
+    [savingSettings, session, showToast],
+  );
+
+  const handleSetDefaultProjectMode = useCallback(
+    async (mode: DefaultProjectMode): Promise<boolean> => {
+      if (!session || session.readOnly || savingSettings) return false;
+      setSavingSettings(true);
+      setSettingsError(null);
+      try {
+        const updated = await updateSettings({ defaultProjectMode: mode });
+        setSession((prev) =>
+          prev
+            ? {
+                ...prev,
+                readOnly: updated.readOnly,
+                defaultModel: updated.defaultModel,
+                defaultProjectMode: updated.defaultProjectMode,
+              }
+            : prev,
+        );
+        if (updated.defaultProjectMode === 'none') {
+          setDraftProjectId('');
+        } else {
+          const saved = loadLastProjectId();
+          if (saved && projects.some((p) => p.id === saved)) {
+            setDraftProjectId(saved);
+          }
+        }
+        showToast(
+          updated.defaultProjectMode === 'remember_last'
+            ? '新建将自动记住上次项目'
+            : '新建将默认不归属项目',
+        );
+        return true;
+      } catch (err) {
+        setSettingsError(getFriendlyErrorMessage(err));
+        return false;
+      } finally {
+        setSavingSettings(false);
+      }
+    },
+    [projects, savingSettings, session, showToast],
   );
 
   const handleCycleTheme = useCallback(() => {
@@ -463,6 +704,11 @@ export function App() {
     }
     dropToUnpaired('logged_out');
   }, [dropToUnpaired]);
+
+  const openOverlay = useCallback((next: ActiveOverlay) => {
+    setSettingsError(null);
+    setOverlay(next);
+  }, []);
 
   // 1. Direct QR `/pair` bootstrap route
   if (route.kind === 'pair' && authStatus !== 'authenticated') {
@@ -505,54 +751,134 @@ export function App() {
     );
   }
 
-  // 4. Conversation detail view
-  if (route.kind === 'conversation') {
-    const activeConv = conversations.find((c) => c.id === route.id) ?? null;
-    const projName = activeConv?.projectId
-      ? projects.find((p) => p.id === activeConv.projectId)?.name
-      : undefined;
+  const effectiveDraftModel = draftModelOverride ?? session.defaultModel;
+  const selectedProjectName = draftProjectId
+    ? projects.find((p) => p.id === draftProjectId)?.name ?? null
+    : null;
 
-    return (
-      <ConversationDetailView
-        conversationId={route.id}
-        initialConversation={activeConv}
-        projectName={projName}
-        readOnly={session.readOnly}
-        capabilities={session.capabilities}
-        wsStatus={wsStatus}
-        livePatch={livePatch}
-        onBack={() => navigate('/')}
-        onSubscribeConversation={handleSubscribeConversation}
-        onUpdateSubscriptionCursor={handleUpdateSubscriptionCursor}
-        onUnsubscribeConversation={handleUnsubscribeConversation}
-        onConversationUpdated={handleConversationUpdated}
-      />
-    );
-  }
+  const activeConversationId = route.kind === 'conversation' ? route.id : null;
+  const activeConv = activeConversationId
+    ? conversations.find((c) => c.id === activeConversationId) ?? null
+    : null;
+  const activeProjName = activeConv?.projectId
+    ? projects.find((p) => p.id === activeConv.projectId)?.name
+    : undefined;
 
-  // 5. Home: conversation list view
   return (
-    <ConversationListView
-      device={session.device}
-      readOnly={session.readOnly}
-      capabilities={session.capabilities}
-      wsStatus={wsStatus}
-      themeMode={themeMode}
-      projects={projects}
-      conversations={conversations}
-      selectedProjectId={selectedProjectId}
-      loading={listLoading}
-      loadingMore={loadingMore}
-      hasMore={Boolean(nextPageToken)}
-      error={listError}
-      onSelectProject={handleSelectProject}
-      onRefresh={() => void refreshHomeData()}
-      onLoadMore={() => void handleLoadMore()}
-      onOpenConversation={handleOpenConversation}
-      onCreatedConversation={handleCreatedConversation}
-      onCycleTheme={handleCycleTheme}
-      onReconnectWs={() => wsRef.current?.reconnectNow()}
-      onLogout={handleLogout}
-    />
+    <div className="app-shell">
+      {route.kind === 'conversation' ? (
+        <ActiveChatView
+          conversationId={route.id}
+          initialConversation={activeConv}
+          projectName={activeProjName}
+          defaultModel={session.defaultModel}
+          optimisticPrompt={optimisticPrompt}
+          readOnly={session.readOnly}
+          capabilities={session.capabilities}
+          wsStatus={wsStatus}
+          livePatch={livePatch}
+          onOpenDrawer={() => openOverlay('drawer')}
+          onStartNewChat={handleStartNewChat}
+          onReconnectWs={() => wsRef.current?.reconnectNow()}
+          onSubscribeConversation={handleSubscribeConversation}
+          onUpdateSubscriptionCursor={handleUpdateSubscriptionCursor}
+          onUnsubscribeConversation={handleUnsubscribeConversation}
+          onConversationUpdated={handleConversationUpdated}
+        />
+      ) : (
+        <NewChatView
+          wsStatus={wsStatus}
+          readOnly={session.readOnly}
+          capabilities={session.capabilities}
+          defaultModel={session.defaultModel}
+          selectedModel={effectiveDraftModel}
+          selectedProjectId={draftProjectId}
+          selectedProjectName={selectedProjectName}
+          onOpenDrawer={() => openOverlay('drawer')}
+          onOpenModelPicker={() => openOverlay('model')}
+          onOpenProjectPicker={() => openOverlay('project')}
+          onOpenSettings={() => openOverlay('settings')}
+          onReconnectWs={() => wsRef.current?.reconnectNow()}
+          onCreatedConversation={handleCreatedConversation}
+          onNotify={showToast}
+        />
+      )}
+
+      <HistoryDrawer
+        open={overlay === 'drawer'}
+        projects={projects}
+        conversations={conversations}
+        activeConversationId={activeConversationId}
+        filterProjectId={drawerFilterProjectId}
+        defaultModel={session.defaultModel}
+        themeMode={themeMode}
+        wsStatus={wsStatus}
+        loading={listLoading}
+        loadingMore={loadingMore}
+        hasMore={Boolean(nextPageToken)}
+        error={listError}
+        onClose={() => setOverlay(null)}
+        onNewChat={handleStartNewChat}
+        onOpenConversation={handleOpenConversation}
+        onSelectFilterProject={handleSelectDrawerFilterProject}
+        onRefresh={() => void refreshHomeData()}
+        onLoadMore={() => void handleLoadMore()}
+        onOpenSettings={() => openOverlay('settings')}
+        onCycleTheme={handleCycleTheme}
+        onOpenLogout={() => openOverlay('logout')}
+      />
+
+      <ModelPickerSheet
+        open={overlay === 'model'}
+        defaultModel={session.defaultModel}
+        selectedModel={effectiveDraftModel}
+        readOnly={session.readOnly}
+        savingDefault={savingSettings}
+        error={settingsError}
+        onSelectModel={handleSelectDraftModel}
+        onSetDefaultModel={handleSetDefaultModel}
+        onClose={() => setOverlay(null)}
+      />
+
+      <ProjectPickerSheet
+        open={overlay === 'project'}
+        projects={projects}
+        selectedProjectId={draftProjectId}
+        onSelectProject={handleSelectDraftProject}
+        onClose={() => setOverlay(null)}
+      />
+
+      <SettingsSheet
+        open={overlay === 'settings'}
+        device={session.device}
+        readOnly={session.readOnly}
+        defaultModel={session.defaultModel}
+        defaultProjectMode={session.defaultProjectMode}
+        themeMode={themeMode}
+        wsStatus={wsStatus}
+        savingSettings={savingSettings}
+        settingsError={settingsError}
+        onSetDefaultModel={handleSetDefaultModel}
+        onSetDefaultProjectMode={handleSetDefaultProjectMode}
+        onOpenAllModels={() => openOverlay('model')}
+        onChangeTheme={setThemeMode}
+        onReconnectWs={() => wsRef.current?.reconnectNow()}
+        onLogout={handleLogout}
+        onClose={() => setOverlay(null)}
+      />
+
+      <LogoutConfirmModal
+        open={overlay === 'logout'}
+        device={session.device}
+        onConfirm={handleLogout}
+        onClose={() => setOverlay(null)}
+      />
+
+      {toastMessage && (
+        <div className="toast show" role="status" aria-live="polite">
+          {toastMessage}
+        </div>
+      )}
+    </div>
   );
 }

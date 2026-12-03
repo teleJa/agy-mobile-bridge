@@ -18,6 +18,7 @@ import type {
   ControlApiResponse,
   ControlBridgeInfo,
   ControlRevokeDeviceRequest,
+  ControlSetDefaultModelRequest,
   ControlSetReadOnlyRequest,
   ControlStartRequest,
   ControlStopRequest,
@@ -28,6 +29,10 @@ import {
   ensurePrivateDir,
   timingSafeEqualString,
 } from './auth.js';
+import {
+  parseSettingsUpdate,
+  SettingsValidationError,
+} from './settings.js';
 
 export interface BridgeControlHandler {
   readonly version: string;
@@ -36,6 +41,7 @@ export interface BridgeControlHandler {
   stop(params?: ControlStopRequest): Promise<BridgeStatus>;
   regenerateQr(): Promise<BridgeStatus>;
   setReadOnly(readOnly: boolean): Promise<BridgeStatus>;
+  setDefaultModel(params: ControlSetDefaultModelRequest): Promise<BridgeStatus>;
   revokeDevices(params: ControlRevokeDeviceRequest): Promise<BridgeStatus>;
   listDevices(): DeviceRecord[];
 }
@@ -357,6 +363,44 @@ export class ControlApiServer {
       }
       const status = await this.handler.setReadOnly(body.readOnly);
       sendControlJson(res, 200, { ok: true, data: status });
+      return;
+    }
+
+    if (method === 'POST' && pathname === CONTROL_ROUTES.SET_DEFAULT_MODEL) {
+      let body: Record<string, unknown>;
+      try {
+        body = await readControlJsonBody(req);
+      } catch (err) {
+        sendControlJson(res, 400, {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+          code: 'INVALID_REQUEST',
+        });
+        return;
+      }
+      const parsed = parseSettingsUpdate(body);
+      if (!parsed.ok) {
+        sendControlJson(res, 400, {
+          ok: false,
+          error: parsed.error,
+          code: 'INVALID_REQUEST',
+        });
+        return;
+      }
+      try {
+        const status = await this.handler.setDefaultModel(parsed.data);
+        sendControlJson(res, 200, { ok: true, data: status });
+      } catch (err) {
+        if (err instanceof SettingsValidationError) {
+          sendControlJson(res, 400, {
+            ok: false,
+            error: err.message,
+            code: 'INVALID_REQUEST',
+          });
+          return;
+        }
+        throw err;
+      }
       return;
     }
 

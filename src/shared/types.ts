@@ -29,6 +29,16 @@ export type BridgeState = 'stopped' | 'starting' | 'running' | 'stopping' | 'err
 
 export type TransportMode = 'tailscale' | 'loopback';
 
+export type DefaultProjectMode = 'remember_last' | 'none';
+
+export interface ModelOption {
+  id: string;
+  label: string;
+  badge?: string;
+  description: string;
+  group: 'tier' | 'specific';
+}
+
 export interface TransportInfo {
   mode: TransportMode;
   /** External origin reachable by mobile (e.g. "https://host.tailxxxx.ts.net:8443"). */
@@ -82,6 +92,8 @@ export interface BridgeStatus {
   pid: number;
   startedAt: string | null;
   readOnly: boolean;
+  defaultModel: string;
+  defaultProjectMode: DefaultProjectMode;
   transport: TransportInfo | null;
   pairing: PairingQrInfo | null;
   devices: DeviceRecord[];
@@ -267,6 +279,11 @@ export interface ControlSetReadOnlyRequest {
   readOnly: boolean;
 }
 
+export interface ControlSetDefaultModelRequest {
+  defaultModel?: string;
+  defaultProjectMode?: DefaultProjectMode;
+}
+
 export interface ControlRevokeDeviceRequest {
   deviceId?: string;
   all?: boolean;
@@ -278,6 +295,7 @@ export type ControlApiRequest =
   | { action: 'stop'; params?: ControlStopRequest }
   | { action: 'regenerate_qr' }
   | { action: 'set_read_only'; params: ControlSetReadOnlyRequest }
+  | { action: 'set_default_model'; params: ControlSetDefaultModelRequest }
   | { action: 'revoke_device'; params: ControlRevokeDeviceRequest };
 
 export type ControlApiResponse<T = BridgeStatus> =
@@ -301,6 +319,8 @@ export interface PairExchangeResponse {
   device: DeviceRecord;
   csrfToken: string;
   readOnly: boolean;
+  defaultModel: string;
+  defaultProjectMode: DefaultProjectMode;
   transport: TransportMode;
   capabilities: BackendCapabilities;
 }
@@ -309,8 +329,21 @@ export interface SessionMeResponse {
   device: DeviceRecord;
   csrfToken: string;
   readOnly: boolean;
+  defaultModel: string;
+  defaultProjectMode: DefaultProjectMode;
   transport: TransportMode;
   capabilities: BackendCapabilities;
+}
+
+export interface MobileUpdateSettingsRequest {
+  defaultModel?: string;
+  defaultProjectMode?: DefaultProjectMode;
+}
+
+export interface MobileSettingsResponse {
+  readOnly: boolean;
+  defaultModel: string;
+  defaultProjectMode: DefaultProjectMode;
 }
 
 export interface CreateConversationRequest {
@@ -371,6 +404,8 @@ export type WsServerEvent =
       type: 'hello';
       deviceId: string;
       readOnly: boolean;
+      defaultModel: string;
+      defaultProjectMode: DefaultProjectMode;
       capabilities: BackendCapabilities;
       serverTime: string;
     }
@@ -390,6 +425,11 @@ export type WsServerEvent =
       title?: string;
       summary?: string;
     }
-  | { type: 'bridge_settings'; readOnly: boolean }
+  | {
+      type: 'bridge_settings';
+      readOnly: boolean;
+      defaultModel: string;
+      defaultProjectMode: DefaultProjectMode;
+    }
   | { type: 'revoked'; reason: string }
   | { type: 'error'; code: string; message: string; conversationId?: string };

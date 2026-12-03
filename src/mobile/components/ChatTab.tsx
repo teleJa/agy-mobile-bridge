@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type KeyboardEvent,
@@ -14,23 +15,36 @@ import { getFriendlyErrorMessage, sendMessage } from '../api.js';
 import {
   formatClockTime,
   formatCompactNumber,
+  getModelShortLabel,
   safeJsonPretty,
 } from '../utils.js';
 import {
   IconAlert,
   IconArrowDown,
+  IconArrowUp,
+  IconChevronRight,
   IconLock,
-  IconSend,
+  IconLogo,
   IconSmartphone,
   IconSparkles,
   IconTerminal,
 } from './Icons.js';
 import { MarkdownView } from './MarkdownView.js';
 
+export interface OptimisticPromptHint {
+  conversationId: string;
+  prompt: string;
+  model?: string;
+  createdAt: string;
+}
+
 interface ChatTabProps {
   conversationId: string;
   entries: TranscriptEntry[];
   runState: ConversationRunState;
+  projectName?: string;
+  defaultModel: string;
+  optimisticPrompt?: OptimisticPromptHint | null;
   loading: boolean;
   loadingOlder: boolean;
   hasMore: boolean;
@@ -45,7 +59,7 @@ interface ChatTabProps {
 function formatUsageFooter(entry: TranscriptEntry): string | null {
   const parts: string[] = [];
   if (entry.model) {
-    parts.push(entry.model);
+    parts.push(getModelShortLabel(entry.model));
   }
   if (entry.usage) {
     const tokens: string[] = [];
@@ -71,11 +85,11 @@ function MessageItem({ entry }: { entry: TranscriptEntry }) {
   if (entry.role === 'user') {
     return (
       <div className="msg-row msg-row-user">
-        <div className="msg-bubble-user">
+        <div className="user-bubble">
           <div className="msg-user-text">{entry.content}</div>
-          <div className="msg-user-meta">
+          <div className="user-meta">
             {entry.viaMobile && (
-              <span className="via-mobile-tag">
+              <span className="via-mobile-chip">
                 <IconSmartphone size={11} />
                 <span>来自手机</span>
               </span>
@@ -123,23 +137,24 @@ function MessageItem({ entry }: { entry: TranscriptEntry }) {
   if (entry.role === 'tool') {
     const primaryTool = entry.toolCalls?.[0];
     const toolLabel = primaryTool?.name
-      ? `工具调用：${primaryTool.name}`
+      ? `工具调用 · ${primaryTool.name}`
       : '工具输出';
     const hasArgs = primaryTool && (primaryTool.args || primaryTool.rawArgs);
 
     return (
       <div className="msg-row">
-        <details className="disclosure disclosure-tool">
-          <summary className="disclosure-summary">
-            <IconTerminal size={14} className="disclosure-icon" />
-            <span className="disclosure-title">{toolLabel}</span>
-            {timeText && <span className="disclosure-meta">{timeText}</span>}
+        <details className="disclosure-pill is-tool">
+          <summary className="disclosure-pill-summary">
+            <IconTerminal size={13} className="disc-icon" />
+            <span className="disc-label">{toolLabel}</span>
+            {timeText && <span className="disc-meta">{timeText}</span>}
+            <IconChevronRight size={13} className="disc-arrow" />
           </summary>
-          <div className="disclosure-body">
+          <div className="disclosure-content">
             {hasArgs && (
               <div className="tool-section">
                 <div className="tool-section-label">调用参数</div>
-                <pre className="tool-pre">
+                <pre className="disclosure-pre">
                   {safeJsonPretty(primaryTool.args ?? primaryTool.rawArgs)}
                 </pre>
               </div>
@@ -147,13 +162,13 @@ function MessageItem({ entry }: { entry: TranscriptEntry }) {
             {entry.content && (
               <div className="tool-section">
                 <div className="tool-section-label">输出结果</div>
-                <pre className="tool-pre">{entry.content}</pre>
+                <pre className="disclosure-pre">{entry.content}</pre>
               </div>
             )}
             {entry.error && (
               <div className="tool-section">
                 <div className="tool-section-label tool-section-error">错误</div>
-                <pre className="tool-pre">{entry.error}</pre>
+                <pre className="disclosure-pre">{entry.error}</pre>
               </div>
             )}
           </div>
@@ -162,35 +177,53 @@ function MessageItem({ entry }: { entry: TranscriptEntry }) {
     );
   }
 
-  // role === 'assistant'
+  // role === 'assistant' — full-width ChatGPT/Claude-style clean turn
   const footer = formatUsageFooter(entry);
   const toolCalls = entry.toolCalls ?? [];
+  const modelChip = entry.model ? getModelShortLabel(entry.model) : null;
+  const hasThinking = Boolean(entry.thinking && entry.thinking.trim().length > 0);
+  const hasDisclosures = hasThinking || toolCalls.length > 0;
 
   return (
     <div className="msg-row">
-      <article className="msg-card-assistant">
-        {entry.thinking && entry.thinking.trim().length > 0 && (
-          <details className="disclosure disclosure-thinking">
-            <summary className="disclosure-summary">
-              <IconSparkles size={14} className="disclosure-icon" />
-              <span className="disclosure-title">思考过程</span>
-            </summary>
-            <div className="disclosure-body disclosure-thinking-text">
-              {entry.thinking}
-            </div>
-          </details>
-        )}
+      <article className="assistant-turn">
+        <div className="assistant-head">
+          <span className="assistant-avatar" aria-hidden="true">
+            <IconLogo size={14} />
+          </span>
+          <span className="assistant-name">Antigravity</span>
+          {modelChip && <span className="assistant-model-chip">{modelChip}</span>}
+          {timeText && <span className="assistant-time">{timeText}</span>}
+        </div>
 
-        {toolCalls.length > 0 && (
-          <div className="tool-call-list">
-            {toolCalls.map((tc, i) => (
-              <details key={`${entry.stepIndex}-tc-${i}`} className="disclosure disclosure-tool">
-                <summary className="disclosure-summary">
-                  <IconTerminal size={14} className="disclosure-icon" />
-                  <span className="disclosure-title">工具调用：{tc.name}</span>
+        {hasDisclosures && (
+          <div className="disclosure-stack">
+            {hasThinking && (
+              <details className="disclosure-pill">
+                <summary className="disclosure-pill-summary">
+                  <IconSparkles size={13} className="disc-icon" />
+                  <span className="disc-label">思考过程</span>
+                  <span className="disc-meta">展开</span>
+                  <IconChevronRight size={13} className="disc-arrow" />
                 </summary>
-                <div className="disclosure-body">
-                  <pre className="tool-pre">
+                <div className="disclosure-content disclosure-thinking-text">
+                  {entry.thinking}
+                </div>
+              </details>
+            )}
+
+            {toolCalls.map((tc, i) => (
+              <details
+                key={`${entry.stepIndex}-tc-${i}`}
+                className="disclosure-pill is-tool"
+              >
+                <summary className="disclosure-pill-summary">
+                  <IconTerminal size={13} className="disc-icon" />
+                  <span className="disc-label">工具调用 · {tc.name}</span>
+                  <IconChevronRight size={13} className="disc-arrow" />
+                </summary>
+                <div className="disclosure-content">
+                  <pre className="disclosure-pre">
                     {safeJsonPretty(tc.args ?? tc.rawArgs ?? {})}
                   </pre>
                 </div>
@@ -212,10 +245,9 @@ function MessageItem({ entry }: { entry: TranscriptEntry }) {
           </div>
         )}
 
-        {(footer || timeText) && (
-          <div className="msg-assistant-footer">
-            {footer && <span className="msg-model-meta">{footer}</span>}
-            {timeText && <span className="msg-time">{timeText}</span>}
+        {footer && (
+          <div className="assistant-foot">
+            <span className="msg-model-meta">{footer}</span>
           </div>
         )}
       </article>
@@ -227,6 +259,9 @@ export function ChatTab({
   conversationId,
   entries,
   runState,
+  projectName,
+  defaultModel,
+  optimisticPrompt,
   loading,
   loadingOlder,
   hasMore,
@@ -247,6 +282,22 @@ export function ChatTab({
   const nearBottomRef = useRef(true);
   const prevLastStepRef = useRef<number>(-1);
   const initialScrolledRef = useRef(false);
+
+  const showOptimistic =
+    entries.length === 0 &&
+    Boolean(optimisticPrompt && optimisticPrompt.conversationId === conversationId);
+
+  const lastKnownModel = useMemo(() => {
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      if (entries[i].model) {
+        return getModelShortLabel(entries[i].model);
+      }
+    }
+    if (optimisticPrompt?.conversationId === conversationId && optimisticPrompt.model) {
+      return getModelShortLabel(optimisticPrompt.model);
+    }
+    return getModelShortLabel(defaultModel);
+  }, [entries, optimisticPrompt, conversationId, defaultModel]);
 
   // Reset scroll tracking when switching conversation
   useEffect(() => {
@@ -290,7 +341,7 @@ export function ChatTab({
     const ta = textareaRef.current;
     if (!ta) return;
     ta.style.height = 'auto';
-    ta.style.height = `${Math.min(ta.scrollHeight, 132)}px`;
+    ta.style.height = `${Math.min(ta.scrollHeight, 120)}px`;
   }, [draft]);
 
   const handleScroll = () => {
@@ -330,13 +381,15 @@ export function ChatTab({
     }
   };
 
-  const isRunning = runState === 'RUN_STATE_RUNNING';
+  const isRunning = runState === 'RUN_STATE_RUNNING' || showOptimistic;
+  const isCancelling = runState === 'RUN_STATE_CANCELLING';
+  const canSend = !sending && draft.trim().length > 0;
 
   return (
     <div className="chat-layout">
       <div
         ref={scrollRef}
-        className="main-scroll chat-scroll"
+        className="main-scroll chat-scroll-container"
         onScroll={handleScroll}
       >
         <div className="content-container chat-messages">
@@ -365,7 +418,22 @@ export function ChatTab({
             </div>
           )}
 
-          {loading && entries.length === 0 ? (
+          {showOptimistic && optimisticPrompt ? (
+            <div className="msg-row msg-row-user">
+              <div className="user-bubble">
+                <div className="msg-user-text">{optimisticPrompt.prompt}</div>
+                <div className="user-meta">
+                  <span className="via-mobile-chip">
+                    <IconSmartphone size={11} />
+                    <span>来自手机</span>
+                  </span>
+                  <span className="msg-time-on-accent">
+                    {formatClockTime(optimisticPrompt.createdAt) || '刚刚'}
+                  </span>
+                </div>
+              </div>
+            </div>
+          ) : loading && entries.length === 0 ? (
             <div className="skeleton-list" aria-label="正在加载对话记录">
               {[0, 1, 2].map((i) => (
                 <div key={i} className="skeleton-card">
@@ -389,6 +457,20 @@ export function ChatTab({
               <MessageItem key={`${entry.stepIndex}-${entry.role}`} entry={entry} />
             ))
           )}
+
+          {isRunning && (
+            <div className="streaming-indicator" role="status" aria-live="polite">
+              <span className="live-dot-sm is-running" aria-hidden="true" />
+              <span>桌面 Antigravity 正在实时输出…</span>
+            </div>
+          )}
+
+          {isCancelling && (
+            <div className="streaming-indicator is-warn" role="status" aria-live="polite">
+              <span className="live-dot-sm is-warn" aria-hidden="true" />
+              <span>正在取消当前执行步骤…</span>
+            </div>
+          )}
         </div>
 
         {hasUnreadBelow && (
@@ -403,17 +485,8 @@ export function ChatTab({
         )}
       </div>
 
-      {isRunning && (
-        <div className="running-banner" role="status" aria-live="polite">
-          <span className="pulse-dot" aria-hidden="true" />
-          <span className="running-banner-text">
-            桌面 Antigravity 正在执行，步骤完成后自动同步…
-          </span>
-        </div>
-      )}
-
-      <footer className="composer-bar">
-        <div className="content-container composer-inner">
+      <footer className="composer-wrap">
+        <div className="content-container composer-outer">
           {sendError && (
             <div className="composer-error" role="alert">
               <IconAlert size={14} />
@@ -422,38 +495,48 @@ export function ChatTab({
           )}
 
           {readOnly ? (
-            <div className="readonly-composer-bar" role="status">
-              <IconLock size={15} className="readonly-composer-icon" />
+            <div className="readonly-bar" role="status">
+              <IconLock size={15} />
               <span>当前为只读监控模式，请在桌面端关闭后发送指令</span>
             </div>
           ) : !capabilities.sendMessage ? (
-            <div className="readonly-composer-bar" role="status">
-              <IconAlert size={15} className="readonly-composer-icon" />
+            <div className="readonly-bar" role="status">
+              <IconAlert size={15} />
               <span>当前后端暂不支持追加消息</span>
             </div>
           ) : (
-            <div className="composer-row">
+            <div className="composer-card">
               <textarea
                 ref={textareaRef}
-                className="composer-input"
-                placeholder="发送指令给桌面端 Antigravity…"
+                className="composer-textarea"
+                placeholder="继续发消息给桌面 Antigravity..."
                 rows={1}
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
                 onKeyDown={handleKeyDown}
                 disabled={sending}
-                aria-label="输入消息"
+                aria-label="追加指令"
               />
-              <button
-                type="button"
-                className="btn btn-primary composer-send-btn"
-                onClick={() => void handleSend()}
-                disabled={sending || draft.trim().length === 0}
-                aria-label="发送消息"
-              >
-                <IconSend size={16} />
-                <span>{sending ? '发送中' : '发送'}</span>
-              </button>
+              <div className="composer-toolbar">
+                <div className="ctx-muted-meta">
+                  <span className="ctx-muted-item">{lastKnownModel}</span>
+                  <span className="ctx-muted-dot" aria-hidden="true">·</span>
+                  <span className="ctx-muted-item">{projectName || '未归属项目'}</span>
+                </div>
+                <button
+                  type="button"
+                  className={`send-circle-btn ${canSend ? 'ready' : ''}`}
+                  onClick={() => void handleSend()}
+                  disabled={!canSend}
+                  aria-label={sending ? '正在发送消息' : '发送消息'}
+                >
+                  {sending ? (
+                    <span className="btn-spinner" aria-hidden="true" />
+                  ) : (
+                    <IconArrowUp size={18} strokeWidth={2.5} />
+                  )}
+                </button>
+              </div>
             </div>
           )}
         </div>

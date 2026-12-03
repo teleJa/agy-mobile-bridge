@@ -8,8 +8,10 @@ import {
   CONTROL_AUTH_HEADER,
   CONTROL_ROUTES,
   DATA_FILES,
+  DEFAULT_MODEL_ID,
+  DEFAULT_PROJECT_MODE,
 } from '../../shared/protocol.js';
-import type { BridgeStatus } from '../../shared/types.js';
+import type { BridgeStatus, DefaultProjectMode } from '../../shared/types.js';
 import { createBridgeControlClient, readControlBridgeInfo } from '../control-client.js';
 
 function makeSampleStatus(overrides: Partial<BridgeStatus> = {}): BridgeStatus {
@@ -19,6 +21,8 @@ function makeSampleStatus(overrides: Partial<BridgeStatus> = {}): BridgeStatus {
     pid: process.pid,
     startedAt: '2026-12-03T03:00:00Z',
     readOnly: false,
+    defaultModel: DEFAULT_MODEL_ID,
+    defaultProjectMode: DEFAULT_PROJECT_MODE,
     transport: {
       mode: 'tailscale',
       origin: 'https://my-desktop.tail00000.ts.net:8443',
@@ -101,6 +105,34 @@ describe('MCP control-client', () => {
           res.end(JSON.stringify({ ok: true, data: currentStatus }));
           return;
         }
+        if (req.url === CONTROL_ROUTES.SET_DEFAULT_MODEL && req.method === 'POST') {
+          if (
+            typeof body.defaultModel === 'string' &&
+            !/^[a-zA-Z0-9._:-]+$/.test(body.defaultModel.trim())
+          ) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                ok: false,
+                code: 'INVALID_REQUEST',
+                error: 'Invalid defaultModel',
+              }),
+            );
+            return;
+          }
+          currentStatus = {
+            ...currentStatus,
+            ...(typeof body.defaultModel === 'string'
+              ? { defaultModel: body.defaultModel.trim() }
+              : {}),
+            ...(body.defaultProjectMode === 'remember_last' || body.defaultProjectMode === 'none'
+              ? { defaultProjectMode: body.defaultProjectMode as DefaultProjectMode }
+              : {}),
+          };
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, data: currentStatus }));
+          return;
+        }
         if (req.url === CONTROL_ROUTES.STOP && req.method === 'POST') {
           currentStatus = { ...currentStatus, state: 'stopped', transport: null, pairing: null };
           res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -166,6 +198,22 @@ describe('MCP control-client', () => {
     assert.equal(ro.ok, true);
     if (ro.ok) {
       assert.equal(ro.data.readOnly, true);
+    }
+
+    const dm = await client.setDefaultModel({
+      defaultModel: 'claude-sonnet-5-5-high',
+      defaultProjectMode: 'none',
+    });
+    assert.equal(dm.ok, true);
+    if (dm.ok) {
+      assert.equal(dm.data.defaultModel, 'claude-sonnet-5-5-high');
+      assert.equal(dm.data.defaultProjectMode, 'none');
+    }
+
+    const badDm = await client.setDefaultModel({ defaultModel: 'bad model!' });
+    assert.equal(badDm.ok, false);
+    if (!badDm.ok) {
+      assert.equal(badDm.code, 'INVALID_REQUEST');
     }
 
     const stopped = await client.stop();

@@ -84,6 +84,7 @@ function formatStatusText(res: ControlApiResponse<BridgeStatus>): string {
     `${PLUGIN_DISPLAY_NAME} (${PLUGIN_NAME} v${s.version})`,
     `- 状态：${s.state}`,
     `- 只读模式：${s.readOnly ? '开启（仅监控）' : '关闭（可发送指令）'}`,
+    `- 默认模型：${s.defaultModel}`,
     `- Tailscale：${
       s.tailscaleAvailable
         ? `可用 (${s.tailscaleDnsName ?? 'unknown'})`
@@ -287,6 +288,38 @@ export function createMobileConnectMcpServer(
     },
     async (args) => {
       const res = await controlClient.setReadOnly(args.readOnly);
+      return buildAppToolResult(res);
+    },
+  );
+
+  registerAppTool(
+    server,
+    MCP_TOOLS.SET_DEFAULT_MODEL,
+    {
+      title: 'Set Default New Conversation Model',
+      description:
+        'Update the persisted default model and/or default project mode for new mobile conversations.',
+      inputSchema: {
+        defaultModel: z
+          .string()
+          .trim()
+          .min(1)
+          .max(120)
+          .regex(/^[a-zA-Z0-9._:-]+$/)
+          .optional(),
+        defaultProjectMode: z.enum(['remember_last', 'none']).optional(),
+      },
+      _meta: appOnlyMeta,
+    },
+    async (args) => {
+      if (args.defaultModel === undefined && args.defaultProjectMode === undefined) {
+        return buildAppToolResult({
+          ok: false,
+          code: 'INVALID_REQUEST',
+          error: 'At least one of defaultModel or defaultProjectMode must be provided.',
+        });
+      }
+      const res = await controlClient.setDefaultModel(args);
       return buildAppToolResult(res);
     },
   );
