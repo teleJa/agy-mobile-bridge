@@ -11,36 +11,45 @@ Control desktop **Antigravity 2.0** directly from your **Android phone with embe
 
 ---
 
+## Demo
+
+<p align="center">
+  <img src="./docs/media/demo.gif" alt="Antigravity Mobile Connect Demo" width="100%" />
+</p>
+
+<p align="center">
+  <a href="https://github.com/teleJa/agy-mobile-bridge/releases/download/v0.3.0/agy-mobile-connect-demo.mp4">▶ Watch / Download HD MP4 Demo (1280×720)</a>
+</p>
+
+---
+
+## Screenshots
+
+### Desktop Control Center (MCP App · Dark & Light)
+
+| Dark Theme | Light Theme |
+| :---: | :---: |
+| <img src="./docs/media/desktop-panel-dark.png" alt="Desktop MCP App Panel — Dark Theme" width="100%" /> | <img src="./docs/media/desktop-panel-light.png" alt="Desktop MCP App Panel — Light Theme" width="100%" /> |
+
+### Mobile Client (Android Embedded `tsnet` / Mobile PWA)
+
+| Conversations (Dark) | Live Chat & Steps (Light) | Read-Only Git Diff (Dark) |
+| :---: | :---: | :---: |
+| <img src="./docs/media/mobile-home-dark.png" alt="Mobile Conversation List — Dark Theme" width="260" /> | <img src="./docs/media/mobile-chat-light.png" alt="Mobile Live Chat — Light Theme" width="260" /> | <img src="./docs/media/mobile-diff-dark.png" alt="Mobile Git Diff Viewer — Dark Theme" width="260" /> |
+
+---
+
 ## Architecture
 
 Antigravity Mobile Connect uses the official **Antigravity Plugin Sidecar + MCP App** architecture (pure Node.js >= 20, zero native Node addons) paired with an optional native **Android (`work.tbruce.agymobile`)** client that embeds Tailscale's user-space `tsnet` stack via Go `c-shared` JNI:
 
-```mermaid
-flowchart LR
-  subgraph Mobile["Mobile Clients"]
-    ANDROID["Android App (work.tbruce.agymobile)\nWebView + Go tsnet + PackageInstaller"]
-    BROWSER["Mobile Browser (iOS / Android)\nvia Tailscale VPN"]
-  end
-
-  MESH(["Tailscale WireGuard TLS\nPrivate Tailnet HTTPS :8443"])
-
-  subgraph Desktop["Desktop Antigravity Plugin (agy-mobile-bridge)"]
-    PANEL["MCP App Panel\nQR Pairing, Read-Only & Revocation"]
-    BRIDGE["Sidecar Bridge (127.0.0.1)\nTailscaleServeTransport + HTTP/WS + Mobile PWA"]
-    BACKEND["DesktopSyncBackend\nExtensible SessionBackend"]
-  end
-
-  subgraph Host["Antigravity Desktop 2.0"]
-    AGY["ConversationService / agentapi\ntranscript.jsonl / brain/ / git diff"]
-  end
-
-  ANDROID <-->|"Embedded user-space tsnet\n(no phone VPN app)"| MESH
-  BROWSER <-->|"Private HTTPS / WSS"| MESH
-  MESH <-->|"tailscale serve\n(foreground, default-off)"| BRIDGE
-  PANEL <-->|"Loopback Control API\n(0600 token)"| BRIDGE
-  BRIDGE <--> BACKEND
-  BACKEND <--> AGY
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/media/architecture-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./docs/media/architecture-light.svg" />
+    <img alt="Antigravity Mobile Connect Architecture" src="./docs/media/architecture-light.svg" width="100%" />
+  </picture>
+</p>
 
 ---
 

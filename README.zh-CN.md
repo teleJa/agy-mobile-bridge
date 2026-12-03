@@ -11,36 +11,45 @@
 
 ---
 
+## 交互演示
+
+<p align="center">
+  <img src="./docs/media/demo.gif" alt="Antigravity Mobile Connect 交互演示" width="100%" />
+</p>
+
+<p align="center">
+  <a href="https://github.com/teleJa/agy-mobile-bridge/releases/download/v0.3.0/agy-mobile-connect-demo.mp4">▶ 观看 / 下载高清 MP4 演示视频 (1280×720)</a>
+</p>
+
+---
+
+## 界面预览
+
+### 桌面端控制面板（MCP App · 深色 / 浅色主题）
+
+| 深色主题 | 浅色主题 |
+| :---: | :---: |
+| <img src="./docs/media/desktop-panel-dark.png" alt="桌面端 MCP App 控制面板 — 深色主题" width="100%" /> | <img src="./docs/media/desktop-panel-light.png" alt="桌面端 MCP App 控制面板 — 浅色主题" width="100%" /> |
+
+### 移动端客户端（Android 内置 `tsnet` / Mobile PWA）
+
+| 对话列表（深色） | 实时对话与步骤流（浅色） | 只读 Git Diff（深色） |
+| :---: | :---: | :---: |
+| <img src="./docs/media/mobile-home-dark.png" alt="移动端对话列表 — 深色主题" width="260" /> | <img src="./docs/media/mobile-chat-light.png" alt="移动端实时对话 — 浅色主题" width="260" /> | <img src="./docs/media/mobile-diff-dark.png" alt="移动端只读 Git Diff — 深色主题" width="260" /> |
+
+---
+
 ## 架构概览
 
 项目采用官方合规的 **Antigravity Plugin Sidecar + MCP App** 架构（纯 Node.js >= 20、零原生 Node addon），并配套内置用户态 Go `tsnet`（`c-shared` JNI）的原生 **Android 客户端（`work.tbruce.agymobile`）**：
 
-```mermaid
-flowchart LR
-  subgraph Mobile["移动端"]
-    ANDROID["Android 客户端 (work.tbruce.agymobile)\nWebView + Go tsnet + PackageInstaller"]
-    BROWSER["任意手机浏览器 (iOS / Android)\n经 Tailscale VPN"]
-  end
-
-  MESH(["Tailscale WireGuard TLS\n私有 Tailnet HTTPS :8443"])
-
-  subgraph Desktop["桌面端 Antigravity 插件 (agy-mobile-bridge)"]
-    PANEL["MCP App 控制面板\n二维码配对、只读开关与设备吊销"]
-    BRIDGE["Sidecar Bridge (127.0.0.1)\nTailscaleServeTransport + HTTP/WS + Mobile PWA"]
-    BACKEND["DesktopSyncBackend\n可扩展 SessionBackend 接口"]
-  end
-
-  subgraph Host["Antigravity Desktop 2.0"]
-    AGY["ConversationService / agentapi\ntranscript.jsonl / brain/ / git diff"]
-  end
-
-  ANDROID <-->|"内置用户态 tsnet\n（手机端免装 VPN）"| MESH
-  BROWSER <-->|"私有 HTTPS / WSS"| MESH
-  MESH <-->|"tailscale serve\n（前台托管、默认关闭）"| BRIDGE
-  PANEL <-->|"本地回环 Control API\n（0600 控制令牌）"| BRIDGE
-  BRIDGE <--> BACKEND
-  BACKEND <--> AGY
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/media/architecture-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./docs/media/architecture-light.svg" />
+    <img alt="Antigravity Mobile Connect 架构图" src="./docs/media/architecture-light.svg" width="100%" />
+  </picture>
+</p>
 
 ---
 
