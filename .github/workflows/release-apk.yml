@@ -1,0 +1,335 @@
+name: Release Android APK
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version_code:
+        description: "Optional positive integer Android versionCode override (defaults to android/app/build.gradle.kts)"
+        required: false
+        type: string
+      version_name:
+        description: "Optional Android versionName override (defaults to android/app/build.gradle.kts)"
+        required: false
+        type: string
+      notes:
+        description: "Optional release notes embedded in signed latest.json"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  GOTOOLCHAIN: auto
+  NDK_VERSION: "26.3.11579264"
+
+jobs:
+  build-and-release-apk:
+    name: Build & Sign arm64-v8a APK + Ed25519 Manifest
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.x"
+          cache-dependency-path: android/go-tsnet/go.sum
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK 35, Build Tools 35.0.0, and NDK 26
+        run: |
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;${NDK_VERSION}"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Resolve and validate version metadata
+        id: version
+        env:
+          INPUT_VERSION_NAME: ${{ inputs.version_name }}
+          INPUT_VERSION_CODE: ${{ inputs.version_code }}
+          INPUT_NOTES: ${{ inputs.notes }}
+        run: |
+          set -euo pipefail
+          GRADLE_VERSION_CODE="$(node -e '
+            const fs = require("node:fs");
+            const src = fs.readFileSync("android/app/build.gradle.kts", "utf8");
+            const m = src.match(/val\s+configuredVersionCode[\s\S]*?\?:\s*([1-9][0-9]*)/);
+            if (!m) process.exit(1);
+            process.stdout.write(m[1]);
+          ')"
+          GRADLE_VERSION_NAME="$(node -e '
+            const fs = require("node:fs");
+            const src = fs.readFileSync("android/app/build.gradle.kts", "utf8");
+            const m = src.match(/val\s+configuredVersionName[\s\S]*?\?:\s*"([^"]+)"/);
+            if (!m) process.exit(1);
+            process.stdout.write(m[1]);
+          ')"
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG_VERSION_NAME="${GITHUB_REF_NAME#v}"
+            if [ "${TAG_VERSION_NAME}" != "${GRADLE_VERSION_NAME}" ]; then
+              echo "Error: git tag ${GITHUB_REF_NAME} (${TAG_VERSION_NAME}) does not match android/app/build.gradle.kts default versionName (${GRADLE_VERSION_NAME})." >&2
+              echo "Update versionCode and versionName in android/app/build.gradle.kts before tagging so Android versionCode remains strictly monotonic." >&2
+              exit 1
+            fi
+            VERSION_NAME="${TAG_VERSION_NAME}"
+            VERSION_CODE="${GRADLE_VERSION_CODE}"
+          else
+            VERSION_NAME="${INPUT_VERSION_NAME:-${GRADLE_VERSION_NAME}}"
+            VERSION_CODE="${INPUT_VERSION_CODE:-${GRADLE_VERSION_CODE}}"
+          fi
+
+          if ! [[ "${VERSION_NAME}" =~ ^[0-9A-Za-z._+-]+$ ]]; then
+            echo "Error: invalid version_name: ${VERSION_NAME}" >&2
+            exit 1
+          fi
+          if ! [[ "${VERSION_CODE}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "Error: invalid version_code: ${VERSION_CODE}" >&2
+            exit 1
+          fi
+
+          RELEASE_NOTES="${INPUT_NOTES}"
+          if [ -z "${RELEASE_NOTES}" ] && [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG_MSG="$(git tag -l --format='%(contents)' "${GITHUB_REF_NAME}" | sed -e 's/[[:space:]]*$//')"
+            if [ -n "${TAG_MSG}" ]; then
+              RELEASE_NOTES="${TAG_MSG}"
+            fi
+          fi
+          if [ -z "${RELEASE_NOTES}" ]; then
+            RELEASE_NOTES="Antigravity Mobile Connect v${VERSION_NAME}"
+          fi
+
+          EOF_MARKER="AGY_NOTES_EOF_${GITHUB_RUN_ID}_${RANDOM}"
+          {
+            echo "version_name=${VERSION_NAME}"
+            echo "version_code=${VERSION_CODE}"
+            echo "notes<<${EOF_MARKER}"
+            printf '%s\n' "${RELEASE_NOTES}"
+            echo "${EOF_MARKER}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "Resolved version_name=${VERSION_NAME}, version_code=${VERSION_CODE}"
+
+      - name: Build Go c-shared libagytsnet.so (arm64-v8a)
+        working-directory: android/go-tsnet
+        run: |
+          set -euo pipefail
+          NDK_TOOLCHAIN="${ANDROID_HOME}/ndk/${NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64"
+          if [ ! -x "${NDK_TOOLCHAIN}/bin/aarch64-linux-android26-clang" ]; then
+            echo "Error: NDK clang not found at ${NDK_TOOLCHAIN}/bin/aarch64-linux-android26-clang" >&2
+            exit 1
+          fi
+          SO_OUT="../app/src/main/jniLibs/arm64-v8a/libagytsnet.so"
+          mkdir -p "$(dirname "${SO_OUT}")"
+          GOOS=android GOARCH=arm64 CGO_ENABLED=1 \
+            CC="${NDK_TOOLCHAIN}/bin/aarch64-linux-android26-clang" \
+            CXX="${NDK_TOOLCHAIN}/bin/aarch64-linux-android26-clang++" \
+            go build -buildmode=c-shared -trimpath -buildvcs=false -ldflags="-s -w" \
+            -o "${SO_OUT}" .
+
+      - name: Verify all 13 JNI exports in libagytsnet.so
+        working-directory: android/go-tsnet
+        run: |
+          set -euo pipefail
+          NDK_TOOLCHAIN="${ANDROID_HOME}/ndk/${NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64"
+          SO_OUT="../app/src/main/jniLibs/arm64-v8a/libagytsnet.so"
+          EXPECTED_SYMBOLS=(
+            Java_work_tbruce_agymobile_tsnet_TsnetNative_nativeStart
+            Java_work_tbruce_agymobile_tsnet_TsnetNative_nativeStop
+            Java_work_tbruce_agymobile_tsnet_TsnetNative_nativeGetState
+            Java_work_tbruce_agymobile_tsnet_TsnetNative_nativeConnectQr
+            Java_work_tbruce_agymobile_tsnet_TsnetNative_nativeDisconnectTarget
+            Java_work_tbruce_agymobile_tsnet_TsnetNative_nativeProbeTarget
+            Java_work_tbruce_agymobile_tsnet_TsnetNative_nativeLogoutAndReset
+            Java_work_tbruce_agymobile_tsnet_TsnetNative_nativeGetRecentLogs
+            Java_work_tbruce_agymobile_tsnet_TsnetNative_nativeNotifyNetworkChanged
+            Java_work_tbruce_agymobile_tsnet_TsnetNative_nativeCheckUpdate
+            Java_work_tbruce_agymobile_tsnet_TsnetNative_nativeDownloadUpdate
+            Java_work_tbruce_agymobile_tsnet_TsnetNative_nativeGetUpdateProgress
+            Java_work_tbruce_agymobile_tsnet_TsnetNative_nativeCancelUpdate
+          )
+          EXPORTS="$("${NDK_TOOLCHAIN}/bin/llvm-nm" -D --defined-only "${SO_OUT}")"
+          for sym in "${EXPECTED_SYMBOLS[@]}"; do
+            if ! grep -qw "${sym}" <<<"${EXPORTS}"; then
+              echo "Error: missing JNI export symbol: ${sym}" >&2
+              exit 1
+            fi
+          done
+          echo "Verified ${#EXPECTED_SYMBOLS[@]}/${#EXPECTED_SYMBOLS[@]} JNI symbols in ${SO_OUT}"
+
+      - name: Prepare optional persistent release signing keystore
+        id: signing
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          AGY_KEYSTORE_PASSWORD: ${{ secrets.AGY_KEYSTORE_PASSWORD }}
+          AGY_KEY_ALIAS: ${{ secrets.AGY_KEY_ALIAS }}
+          AGY_KEY_PASSWORD: ${{ secrets.AGY_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "${ANDROID_KEYSTORE_B64}" ]; then
+            if [ -z "${AGY_KEYSTORE_PASSWORD}" ] || [ -z "${AGY_KEY_ALIAS}" ] || [ -z "${AGY_KEY_PASSWORD}" ]; then
+              echo "Error: ANDROID_KEYSTORE_B64 is set, but AGY_KEYSTORE_PASSWORD / AGY_KEY_ALIAS / AGY_KEY_PASSWORD is missing." >&2
+              exit 1
+            fi
+            KEYSTORE_PATH="${RUNNER_TEMP}/release.p12"
+            printf '%s' "${ANDROID_KEYSTORE_B64}" | tr -d '[:space:]' | base64 --decode > "${KEYSTORE_PATH}"
+            chmod 600 "${KEYSTORE_PATH}"
+            echo "signed=true" >> "${GITHUB_OUTPUT}"
+            echo "keystore_path=${KEYSTORE_PATH}" >> "${GITHUB_OUTPUT}"
+            echo "Configured persistent PKCS12 signing keystore for release APK build."
+          else
+            echo "signed=false" >> "${GITHUB_OUTPUT}"
+            echo "keystore_path=" >> "${GITHUB_OUTPUT}"
+            echo "ANDROID_KEYSTORE_B64 secret not configured; falling back to assembleDebug."
+          fi
+
+      - name: Run unit tests and build APK
+        id: gradle_build
+        working-directory: android
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          SIGNED_RELEASE: ${{ steps.signing.outputs.signed }}
+          AGY_KEYSTORE_FILE: ${{ steps.signing.outputs.keystore_path }}
+          AGY_KEYSTORE_PASSWORD: ${{ secrets.AGY_KEYSTORE_PASSWORD }}
+          AGY_KEY_ALIAS: ${{ secrets.AGY_KEY_ALIAS }}
+          AGY_KEY_PASSWORD: ${{ secrets.AGY_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          GRADLE_ARGS=(
+            --no-daemon
+            --console=plain
+            "-Pagymobile.versionCode=${VERSION_CODE}"
+            "-Pagymobile.versionName=${VERSION_NAME}"
+          )
+          if [ "${SIGNED_RELEASE}" = "true" ]; then
+            ./gradlew testDebugUnitTest assembleRelease "${GRADLE_ARGS[@]}"
+            echo "apk_src=android/app/build/outputs/apk/release/app-release.apk" >> "${GITHUB_OUTPUT}"
+          else
+            ./gradlew testDebugUnitTest assembleDebug "${GRADLE_ARGS[@]}"
+            echo "apk_src=android/app/build/outputs/apk/debug/app-debug.apk" >> "${GITHUB_OUTPUT}"
+          fi
+          echo "apk_name=agy-mobile-connect-v${VERSION_NAME}-arm64.apk" >> "${GITHUB_OUTPUT}"
+
+      - name: Clean up temporary signing keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/release.p12"
+
+      - name: Verify APK signature, sign latest.json, and compute SHA256SUMS
+        id: package
+        env:
+          APK_SRC: ${{ steps.gradle_build.outputs.apk_src }}
+          APK_NAME: ${{ steps.gradle_build.outputs.apk_name }}
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          RELEASE_NOTES: ${{ steps.version.outputs.notes }}
+          SIGNED_RELEASE: ${{ steps.signing.outputs.signed }}
+          UPDATE_ED25519_PRIVATE_KEY_B64: ${{ secrets.UPDATE_ED25519_PRIVATE_KEY_B64 }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="release-artifacts"
+          mkdir -p "${OUT_DIR}"
+          APK_PATH="${OUT_DIR}/${APK_NAME}"
+          cp "${APK_SRC}" "${APK_PATH}"
+
+          BUILD_TOOLS="${ANDROID_HOME}/build-tools/35.0.0"
+          APKSIGNER_OUT="$("${BUILD_TOOLS}/apksigner" verify --verbose --print-certs "${APK_PATH}")"
+          printf '%s\n' "${APKSIGNER_OUT}"
+
+          CERT_SHA256="$(printf '%s\n' "${APKSIGNER_OUT}" | sed -nE 's/^Signer #1 certificate SHA-256 digest:[[:space:]]*([0-9a-fA-F]{64}).*/\1/p' | head -1 | tr '[:upper:]' '[:lower:]')"
+          if ! [[ "${CERT_SHA256}" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "Error: failed to extract Signer #1 SHA-256 digest from apksigner output" >&2
+            exit 1
+          fi
+          echo "Extracted APK signing certificate SHA-256: ${CERT_SHA256}"
+
+          if [ "${SIGNED_RELEASE}" = "true" ]; then
+            PINNED_CERT="$(tr -d '[:space:]' < android/scripts/release-signing-cert-sha256.txt | tr '[:upper:]' '[:lower:]')"
+            if [ "${CERT_SHA256}" != "${PINNED_CERT}" ]; then
+              echo "Error: built APK certificate (${CERT_SHA256}) does not match pinned android/scripts/release-signing-cert-sha256.txt (${PINNED_CERT})" >&2
+              exit 1
+            fi
+            echo "Verified APK signing certificate matches pinned release-signing-cert-sha256.txt"
+          fi
+
+          "${BUILD_TOOLS}/aapt2" dump badging "${APK_PATH}" | grep -E "^(package:|sdkVersion:|minSdkVersion:|native-code:)"
+
+          if [ -n "${UPDATE_ED25519_PRIVATE_KEY_B64}" ]; then
+            if [ "${SIGNED_RELEASE}" != "true" ]; then
+              echo "Error: UPDATE_ED25519_PRIVATE_KEY_B64 is configured, but APK was not signed with the persistent release keystore." >&2
+              exit 1
+            fi
+            node android/scripts/sign-release-manifest.mjs \
+              --apk "${APK_PATH}" \
+              --apk-name "${APK_NAME}" \
+              --version-code "${VERSION_CODE}" \
+              --version-name "${VERSION_NAME}" \
+              --min-sdk 26 \
+              --abi arm64-v8a \
+              --cert-sha256 "${CERT_SHA256}" \
+              --notes "${RELEASE_NOTES}" \
+              --out "${OUT_DIR}/latest.json"
+            node android/scripts/sign-release-manifest.mjs \
+              --verify "${OUT_DIR}/latest.json" \
+              --apk "${APK_PATH}"
+            echo "manifest_signed=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "UPDATE_ED25519_PRIVATE_KEY_B64 secret not configured; skipping signed latest.json generation."
+            echo "manifest_signed=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+          (
+            cd "${OUT_DIR}"
+            if [ -f latest.json ]; then
+              sha256sum "${APK_NAME}" latest.json > SHA256SUMS.txt
+            else
+              sha256sum "${APK_NAME}" > SHA256SUMS.txt
+            fi
+            cat SHA256SUMS.txt
+          )
+
+          test -f "${APK_PATH}"
+          test -f "${OUT_DIR}/SHA256SUMS.txt"
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: agy-mobile-connect-v${{ steps.version.outputs.version_name }}-arm64
+          path: release-artifacts/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-artifacts/*

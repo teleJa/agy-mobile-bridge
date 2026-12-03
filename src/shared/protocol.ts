@@ -1,0 +1,141 @@
+/**
+ * Frozen protocol constants, routes, headers, close codes, and security defaults.
+ *
+ * Stage 2 workers MUST treat this file as read-only unless coordinated via @coordinator.
+ */
+
+export const PLUGIN_NAME = 'agy-mobile-bridge';
+export const PLUGIN_DISPLAY_NAME = 'Mobile Connect';
+export const SIDECAR_ID = 'agy-mobile-bridge/bridge';
+export const MCP_SERVER_KEY = 'mobile';
+export const MCP_SERVER_FULL_NAME = `${PLUGIN_NAME}_${MCP_SERVER_KEY}`;
+
+export const MCP_APP_RESOURCE_URI = 'ui://agy-mobile-bridge/panel.html';
+export const MCP_APP_MIME_TYPE = 'text/html;profile=mcp-app';
+
+/** Tool names exposed on the MCP server. */
+export const MCP_TOOLS = {
+  OPEN_PANEL: 'open_mobile_connect',
+  GET_STATUS: 'mobile_connect_get_status',
+  START_BRIDGE: 'mobile_connect_start',
+  STOP_BRIDGE: 'mobile_connect_stop',
+  REGENERATE_QR: 'mobile_connect_regenerate_qr',
+  SET_READ_ONLY: 'mobile_connect_set_read_only',
+  REVOKE_DEVICE: 'mobile_connect_revoke_device',
+} as const;
+
+// ---------------------------------------------------------------------------
+// Persistent files under `${PLUGIN_DATA}` (all written with mode 0600)
+// ---------------------------------------------------------------------------
+
+export const DATA_FILES = {
+  CONTROL_INFO: 'bridge-control.json',
+  DEVICES: 'devices.json',
+  SETTINGS: 'settings.json',
+  AUDIT_LOG: 'audit.jsonl',
+  UPDATES_DIR: 'updates',
+} as const;
+
+// ---------------------------------------------------------------------------
+// Control API (loopback 127.0.0.1 only, between MCP Server & Bridge Sidecar)
+// ---------------------------------------------------------------------------
+
+export const CONTROL_AUTH_HEADER = 'x-agy-bridge-control-token';
+
+export const CONTROL_ROUTES = {
+  HEALTH: '/control/health',
+  STATUS: '/control/status',
+  START: '/control/start',
+  STOP: '/control/stop',
+  REGENERATE_QR: '/control/qr/regenerate',
+  SET_READ_ONLY: '/control/settings/read-only',
+  REVOKE_DEVICE: '/control/devices/revoke',
+  DEVICES: '/control/devices',
+} as const;
+
+// ---------------------------------------------------------------------------
+// Mobile HTTP API routes (served behind Tailscale Serve or loopback test mode)
+// ---------------------------------------------------------------------------
+
+export const MOBILE_ROUTES = {
+  HEALTH: '/health',
+  PAIR_PAGE: '/pair',
+  PAIR_EXCHANGE: '/api/pair/exchange',
+  SESSION_ME: '/api/session/me',
+  SESSION_LOGOUT: '/api/session/logout',
+  PROJECTS: '/api/projects',
+  CONVERSATIONS: '/api/conversations',
+  CONVERSATION_DETAIL: '/api/conversations/:id',
+  CONVERSATION_TRANSCRIPT: '/api/conversations/:id/transcript',
+  CONVERSATION_MESSAGES: '/api/conversations/:id/messages',
+  CONVERSATION_ARTIFACTS: '/api/conversations/:id/artifacts',
+  CONVERSATION_ARTIFACT_CONTENT: '/api/conversations/:id/artifacts/content',
+  PROJECT_GIT_DIFF: '/api/projects/:id/git-diff',
+  APP_UPDATE_LATEST: '/api/app-update/latest',
+  APP_UPDATE_APK: '/api/app-update/apk',
+} as const;
+
+export const mobileRouteHelpers = {
+  conversationDetail: (id: string): string =>
+    `/api/conversations/${encodeURIComponent(id)}`,
+  conversationTranscript: (id: string): string =>
+    `/api/conversations/${encodeURIComponent(id)}/transcript`,
+  conversationMessages: (id: string): string =>
+    `/api/conversations/${encodeURIComponent(id)}/messages`,
+  conversationArtifacts: (id: string): string =>
+    `/api/conversations/${encodeURIComponent(id)}/artifacts`,
+  conversationArtifactContent: (id: string, relativePath: string): string =>
+    `/api/conversations/${encodeURIComponent(id)}/artifacts/content?path=${encodeURIComponent(relativePath)}`,
+  projectGitDiff: (projectId: string): string =>
+    `/api/projects/${encodeURIComponent(projectId)}/git-diff`,
+} as const;
+
+// ---------------------------------------------------------------------------
+// WebSocket protocol
+// ---------------------------------------------------------------------------
+
+export const WS_PATH = '/ws';
+
+export const WS_CLOSE_CODES = {
+  UNAUTHORIZED: 4001,
+  REVOKED: 4002,
+  BRIDGE_STOPPING: 4003,
+  POLICY_VIOLATION: 4008,
+  MESSAGE_TOO_BIG: 4009,
+  TOO_MANY_CONNECTIONS: 4013,
+} as const;
+
+export const WS_HEARTBEAT_INTERVAL_MS = 30_000;
+export const WS_MAX_PAYLOAD_BYTES = 256 * 1024;
+export const WS_MAX_CONNECTIONS = 16;
+
+// ---------------------------------------------------------------------------
+// Security, pairing & transport constants
+// ---------------------------------------------------------------------------
+
+export const SESSION_COOKIE_NAME = 'agy_mobile_session';
+export const CSRF_HEADER_NAME = 'x-csrf-token';
+
+export const SECURITY = {
+  PAIR_CODE_BYTES: 32,
+  PAIR_CODE_TTL_SECONDS: 180,
+  PAIR_MAX_FAILED_ATTEMPTS: 5,
+  PAIR_RATE_LIMIT_WINDOW_MS: 60_000,
+  PAIR_RATE_LIMIT_MAX_PER_IP: 5,
+  SESSION_TOKEN_BYTES: 32,
+  CSRF_TOKEN_BYTES: 24,
+  SESSION_IDLE_TTL_MS: 24 * 60 * 60 * 1000,
+  SESSION_MAX_TTL_MS: 7 * 24 * 60 * 60 * 1000,
+  MAX_HTTP_BODY_BYTES: 256 * 1024,
+  MAX_DIFF_BYTES: 256 * 1024,
+  MAX_ARTIFACT_BYTES: 2 * 1024 * 1024,
+  AUDIT_MAX_BYTES: 5 * 1024 * 1024,
+} as const;
+
+export const DEFAULT_TAILSCALE_HTTPS_PORT = 8443;
+
+/** Internal environment variable unlocking `loopback` transport strictly for automated local tests. */
+export const ENV_ALLOW_LOOPBACK = 'AGY_MOBILE_ALLOW_LOOPBACK';
+
+/** Title passed to `agentapi send-message --title=...` so Mobile Connect messages are identifiable in transcript.jsonl. */
+export const MOBILE_MESSAGE_TITLE = 'Mobile Connect';

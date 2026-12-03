@@ -1,0 +1,177 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, before, describe, it } from 'node:test';
+import {
+  CONTROL_AUTH_HEADER,
+  CONTROL_ROUTES,
+  DATA_FILES,
+} from '../../shared/protocol.js';
+import type { BridgeStatus } from '../../shared/types.js';
+import { createBridgeControlClient, readControlBridgeInfo } from '../control-client.js';
+
+function makeSampleStatus(overrides: Partial<BridgeStatus> = {}): BridgeStatus {
+  return {
+    state: 'running',
+    version: '0.3.0',
+    pid: process.pid,
+    startedAt: '2026-12-03T03:00:00Z',
+    readOnly: false,
+    transport: {
+      mode: 'tailscale',
+      origin: 'https://my-desktop.tail00000.ts.net:8443',
+      wsUrl: 'wss://my-desktop.tail00000.ts.net:8443/ws',
+      host: 'my-desktop.tail00000.ts.net:8443',
+      localPort: 18443,
+      httpsPort: 8443,
+      isHttps: true,
+      tailscaleNode: 'my-desktop',
+      tailscaleIp: '100.64.0.10',
+    },
+    pairing: {
+      pairUrl: 'https://my-desktop.tail00000.ts.net:8443/pair#c=secret_code_123',
+      qrSvg: '<svg></svg>',
+      createdAt: '2026-12-03T03:00:00Z',
+      expiresAt: '2026-12-03T03:03:00Z',
+      ttlSeconds: 180,
+      burned: false,
+      failedAttempts: 0,
+    },
+    devices: [],
+    activeWsCount: 0,
+    backend: {
+      id: 'desktop-sync',
+      name: 'Desktop Antigravity Sync',
+      lsAddress: 'localhost:5387',
+      capabilities: {
+        listProjects: true,
+        listConversations: true,
+        readTranscript: true,
+        liveStreaming: 'step',
+        createConversation: true,
+        sendMessage: true,
+        cancelTurn: false,
+        selectModelOnCreate: true,
+        switchModelMidThread: false,
+        readArtifacts: true,
+        readGitDiff: true,
+        toolApprovals: false,
+        interactiveQuestions: false,
+      },
+    },
+    tailscaleAvailable: true,
+    tailscaleDnsName: 'my-desktop.tail00000.ts.net',
+    tailscaleError: null,
+    loopbackAllowed: false,
+    lastError: null,
+    ...overrides,
+  };
+}
+
+describe('MCP control-client', () => {
+  let tmpDataDir: string;
+  let server: http.Server;
+  const token = 'control-secret-token-xyz';
+  let currentStatus = makeSampleStatus();
+
+  before(async () => {
+    tmpDataDir = mkdtempSync(join(tmpdir(), 'agy-mcp-ctrl-test-'));
+    server = http.createServer((req, res) => {
+      if (req.headers[CONTROL_AUTH_HEADER] !== token) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, code: 'UNAUTHORIZED', error: 'bad token' }));
+        return;
+      }
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const body = chunks.length
+          ? (JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>)
+          : {};
+        if (req.url === CONTROL_ROUTES.STATUS && req.method === 'GET') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, data: currentStatus }));
+          return;
+        }
+        if (req.url === CONTROL_ROUTES.SET_READ_ONLY && req.method === 'POST') {
+          currentStatus = { ...currentStatus, readOnly: Boolean(body.readOnly) };
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, data: currentStatus }));
+          return;
+        }
+        if (req.url === CONTROL_ROUTES.STOP && req.method === 'POST') {
+          currentStatus = { ...currentStatus, state: 'stopped', transport: null, pairing: null };
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, data: currentStatus }));
+          return;
+        }
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'not found' }));
+      });
+    });
+    await new Promise<void>((resolvePromise) => server.listen(0, '127.0.0.1', () => resolvePromise()));
+  });
+
+  after(async () => {
+    await new Promise<void>((resolvePromise) => server.close(() => resolvePromise()));
+    rmSync(tmpDataDir, { recursive: true, force: true });
+  });
+
+  it('returns SIDECAR_NOT_RUNNING cleanly when bridge-control.json is absent', async () => {
+    const client = createBridgeControlClient({ dataDir: tmpDataDir });
+    const res = await client.getStatus();
+    assert.equal(res.ok, false);
+    if (!res.ok) {
+      assert.equal(res.code, 'SIDECAR_NOT_RUNNING');
+    }
+  });
+
+  it('detects stale dead PID in bridge-control.json', () => {
+    writeFileSync(
+      join(tmpDataDir, DATA_FILES.CONTROL_INFO),
+      JSON.stringify({ pid: 999999, port: 12345, token, startedAt: '', version: '0.3.0' }),
+    );
+    const info = readControlBridgeInfo(tmpDataDir);
+    assert.equal(info.ok, false);
+    if (!info.ok) {
+      assert.equal(info.code, 'SIDECAR_NOT_RUNNING');
+    }
+  });
+
+  it('authenticates and calls STATUS / SET_READ_ONLY / STOP over direct loopback', async () => {
+    const addr = server.address();
+    assert.ok(addr && typeof addr === 'object');
+    writeFileSync(
+      join(tmpDataDir, DATA_FILES.CONTROL_INFO),
+      JSON.stringify({
+        pid: process.pid,
+        port: addr.port,
+        token,
+        startedAt: '2026-12-03T03:00:00Z',
+        version: '0.3.0',
+      }),
+    );
+
+    const client = createBridgeControlClient({ dataDir: tmpDataDir });
+    const st = await client.getStatus();
+    assert.equal(st.ok, true);
+    if (st.ok) {
+      assert.equal(st.data.state, 'running');
+      assert.equal(st.data.readOnly, false);
+    }
+
+    const ro = await client.setReadOnly(true);
+    assert.equal(ro.ok, true);
+    if (ro.ok) {
+      assert.equal(ro.data.readOnly, true);
+    }
+
+    const stopped = await client.stop();
+    assert.equal(stopped.ok, true);
+    if (stopped.ok) {
+      assert.equal(stopped.data.state, 'stopped');
+    }
+  });
+});

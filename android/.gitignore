@@ -1,0 +1,25 @@
+# Gradle & Kotlin caches / build outputs
+.gradle/
+.kotlin/
+build/
+app/build/
+local.properties
+.idea/
+
+# Signing keystores & local environment overrides
+.env
+.env.*
+*.local
+*.p12
+*.jks
+*.keystore
+signing.env
+
+# Compiled native Go tsnet shared libraries & APK artifacts
+app/src/main/jniLibs/
+dist/
+*.apk
+*.aab
+*.so
+*.h
+!go-tsnet/*.h

@@ -1,0 +1,10 @@
+{
+  "command": "node",
+  "args": ["../../dist/bridge-sidecar.mjs"],
+  "env": {
+    "NODE_USE_ENV_PROXY": "0"
+  },
+  "restart_policy": "always",
+  "display_name": "Mobile Connect Bridge",
+  "description": "Local Tailscale Serve HTTPS/WebSocket bridge syncing desktop Antigravity conversations to paired mobile devices."
+}

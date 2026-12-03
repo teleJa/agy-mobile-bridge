@@ -1,0 +1,21 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "agy-mobile-bridge",
+  "displayName": "Mobile Connect",
+  "version": "0.3.0",
+  "description": "Connect your mobile phone to desktop Antigravity by scanning a QR code over private Tailscale Serve HTTPS.",
+  "homepage": "https://github.com/teleJa/agy-mobile-bridge",
+  "repository": "https://github.com/teleJa/agy-mobile-bridge",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open the Mobile Connect QR pairing panel",
+    "Check Mobile Connect bridge status and paired devices",
+    "Stop the Mobile Connect bridge and revoke mobile sessions"
+  ],
+  "author": {
+    "name": "Bruce",
+    "url": "https://t-bruce.work"
+  },
+  "license": "MIT",
+  "keywords": ["mobile", "qr", "tailscale", "remote", "bridge"]
+}

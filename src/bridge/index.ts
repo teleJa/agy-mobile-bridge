@@ -1,0 +1,484 @@
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  DATA_FILES,
+  DEFAULT_TAILSCALE_HTTPS_PORT,
+  PLUGIN_NAME,
+  SIDECAR_ID,
+  WS_CLOSE_CODES,
+} from '../shared/protocol.js';
+import type {
+  BridgeState,
+  BridgeStatus,
+  ControlRevokeDeviceRequest,
+  ControlStartRequest,
+  ControlStopRequest,
+  DeviceRecord,
+  TransportInfo,
+  TransportMode,
+} from '../shared/types.js';
+import { createDesktopSyncBackend } from './backends/desktop-sync.js';
+import type { SessionBackend } from './backends/types.js';
+import {
+  atomicWritePrivateFile,
+  AuditLogger,
+  AuthManager,
+  ensurePrivateDir,
+} from './auth.js';
+import {
+  ControlApiServer,
+  type BridgeControlHandler,
+} from './control-api.js';
+import { MobileHttpServer } from './http-server.js';
+import {
+  detectTailscale,
+  isLoopbackTransportAllowed,
+  LoopbackTestTransport,
+  TailscaleServeTransport,
+  type TailscaleDetectResult,
+  type TransportProvider,
+} from './transport.js';
+
+export const BRIDGE_VERSION = '0.3.0';
+const TAILSCALE_DETECT_CACHE_MS = 5_000;
+
+interface PersistedSettings {
+  version: 1;
+  readOnly: boolean;
+}
+
+export function resolveBridgeDataDir(
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  if (env.AGY_MOBILE_DATA_DIR && env.AGY_MOBILE_DATA_DIR.trim().length > 0) {
+    return resolve(env.AGY_MOBILE_DATA_DIR);
+  }
+  return join(homedir(), '.gemini', 'antigravity', 'plugin_data', PLUGIN_NAME);
+}
+
+export interface BridgeControllerOptions {
+  dataDir: string;
+  backend: SessionBackend;
+  lsAddress?: string | null;
+  version?: string;
+  mobileUiDir?: string;
+  env?: NodeJS.ProcessEnv;
+  now?: () => number;
+  heartbeatIntervalMs?: number;
+  detectTailscaleFn?: () => Promise<TailscaleDetectResult>;
+  createTransportFn?: (mode: TransportMode) => TransportProvider;
+}
+
+export class BridgeController implements BridgeControlHandler {
+  readonly version: string;
+
+  private readonly dataDir: string;
+  private readonly settingsPath: string;
+  private readonly backend: SessionBackend;
+  private readonly lsAddress: string | null;
+  private readonly mobileUiDir?: string;
+  private readonly env: NodeJS.ProcessEnv;
+  private readonly now: () => number;
+  private readonly heartbeatIntervalMs?: number;
+  private readonly detectTailscaleFn: () => Promise<TailscaleDetectResult>;
+  private readonly createTransportFn: (mode: TransportMode) => TransportProvider;
+
+  readonly audit: AuditLogger;
+  readonly auth: AuthManager;
+
+  private state: BridgeState = 'stopped';
+  private startedAt: string | null = null;
+  private readOnly = false;
+  private lastError: string | null = null;
+
+  private httpServer: MobileHttpServer | null = null;
+  private transport: TransportProvider | null = null;
+  private transportInfo: TransportInfo | null = null;
+
+  private cachedTailscale: { result: TailscaleDetectResult; atMs: number } | null = null;
+  private transitionQueue: Promise<unknown> = Promise.resolve();
+
+  constructor(options: BridgeControllerOptions) {
+    this.dataDir = options.dataDir;
+    ensurePrivateDir(this.dataDir);
+    this.settingsPath = join(this.dataDir, DATA_FILES.SETTINGS);
+    this.backend = options.backend;
+    this.lsAddress = options.lsAddress ?? process.env.ANTIGRAVITY_LS_ADDRESS ?? null;
+    this.version = options.version ?? BRIDGE_VERSION;
+    this.mobileUiDir = options.mobileUiDir;
+    this.env = options.env ?? process.env;
+    this.now = options.now ?? (() => Date.now());
+    this.heartbeatIntervalMs = options.heartbeatIntervalMs;
+    this.detectTailscaleFn = options.detectTailscaleFn ?? (() => detectTailscale());
+    this.createTransportFn =
+      options.createTransportFn ??
+      ((mode: TransportMode): TransportProvider =>
+        mode === 'loopback'
+          ? new LoopbackTestTransport(this.env)
+          : new TailscaleServeTransport());
+
+    this.audit = new AuditLogger(this.dataDir, { now: this.now });
+    this.auth = new AuthManager({
+      dataDir: this.dataDir,
+      now: this.now,
+      audit: this.audit,
+    });
+    this.loadSettings();
+  }
+
+  private loadSettings(): void {
+    if (!existsSync(this.settingsPath)) {
+      return;
+    }
+    try {
+      const parsed = JSON.parse(readFileSync(this.settingsPath, 'utf8')) as Partial<PersistedSettings>;
+      if (typeof parsed.readOnly === 'boolean') {
+        this.readOnly = parsed.readOnly;
+      }
+    } catch {
+      // Fall back to default readOnly = false if corrupted.
+    }
+  }
+
+  private saveSettings(): void {
+    const payload: PersistedSettings = {
+      version: 1,
+      readOnly: this.readOnly,
+    };
+    atomicWritePrivateFile(this.settingsPath, JSON.stringify(payload, null, 2));
+  }
+
+  private runSerialized<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.transitionQueue.then(fn, fn);
+    this.transitionQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  private async getTailscaleDetection(force = false): Promise<TailscaleDetectResult> {
+    const nowMs = this.now();
+    if (
+      !force &&
+      this.cachedTailscale &&
+      nowMs - this.cachedTailscale.atMs < TAILSCALE_DETECT_CACHE_MS
+    ) {
+      return this.cachedTailscale.result;
+    }
+    const result = await this.detectTailscaleFn();
+    this.cachedTailscale = { result, atMs: nowMs };
+    return result;
+  }
+
+  listDevices(): DeviceRecord[] {
+    return this.auth.listDevices(this.httpServer?.getConnectedDeviceCounts());
+  }
+
+  async getStatus(): Promise<BridgeStatus> {
+    const ts = await this.getTailscaleDetection(false);
+    return this.buildStatusSnapshot(ts);
+  }
+
+  private buildStatusSnapshot(ts: TailscaleDetectResult): BridgeStatus {
+    const connectedCounts = this.httpServer?.getConnectedDeviceCounts();
+    return {
+      state: this.state,
+      version: this.version,
+      pid: process.pid,
+      startedAt: this.startedAt,
+      readOnly: this.readOnly,
+      transport: this.transportInfo,
+      pairing: this.state === 'running' ? this.auth.getCurrentPairingQr() : null,
+      devices: this.auth.listDevices(connectedCounts),
+      activeWsCount: this.httpServer?.getActiveWsCount() ?? 0,
+      backend: {
+        id: this.backend.id,
+        name: this.backend.name,
+        lsAddress: this.lsAddress,
+        capabilities: this.backend.capabilities,
+      },
+      tailscaleAvailable: ts.available,
+      tailscaleDnsName: ts.dnsName,
+      tailscaleError: ts.error,
+      loopbackAllowed: isLoopbackTransportAllowed(this.env),
+      lastError: this.lastError,
+    };
+  }
+
+  async start(params: ControlStartRequest = {}): Promise<BridgeStatus> {
+    return this.runSerialized(async () => {
+      const requestedMode: TransportMode = params.mode ?? 'tailscale';
+      const requestedHttpsPort = params.httpsPort ?? DEFAULT_TAILSCALE_HTTPS_PORT;
+
+      if (requestedMode === 'loopback' && !isLoopbackTransportAllowed(this.env)) {
+        throw new Error(
+          'Loopback transport is disabled. Set AGY_MOBILE_ALLOW_LOOPBACK=1 strictly for automated local tests.',
+        );
+      }
+
+      if (this.state === 'running' && this.transportInfo) {
+        const sameMode = this.transportInfo.mode === requestedMode;
+        const samePort =
+          requestedMode !== 'tailscale' ||
+          this.transportInfo.httpsPort === requestedHttpsPort;
+        if (sameMode && samePort) {
+          if (typeof params.readOnly === 'boolean' && params.readOnly !== this.readOnly) {
+            this.readOnly = params.readOnly;
+            this.saveSettings();
+            this.httpServer?.broadcastBridgeSettings(this.readOnly);
+            this.audit.log('read_only_changed', { readOnly: this.readOnly });
+          }
+          return this.buildStatusSnapshot(await this.getTailscaleDetection(false));
+        }
+        await this.stopInternal({ revokeAll: false });
+      }
+
+      if (typeof params.readOnly === 'boolean' && params.readOnly !== this.readOnly) {
+        this.readOnly = params.readOnly;
+        this.saveSettings();
+      }
+
+      this.state = 'starting';
+      this.lastError = null;
+
+      const httpServer = new MobileHttpServer({
+        backend: this.backend,
+        auth: this.auth,
+        getTransport: () => this.transportInfo,
+        isReadOnly: () => this.readOnly,
+        dataDir: this.dataDir,
+        mobileUiDir: this.mobileUiDir,
+        heartbeatIntervalMs: this.heartbeatIntervalMs,
+      });
+
+      const transport = this.createTransportFn(requestedMode);
+
+      try {
+        const localPort = await httpServer.listen();
+        const info = await transport.start(localPort, {
+          httpsPort: requestedHttpsPort,
+          onUnexpectedExit: (reason) => {
+            void this.handleUnexpectedTransportExit(transport, reason);
+          },
+        });
+
+        this.httpServer = httpServer;
+        this.transport = transport;
+        this.transportInfo = info;
+        this.state = 'running';
+        this.startedAt = new Date(this.now()).toISOString();
+        this.lastError = null;
+
+        this.auth.generatePairingQr(info.origin);
+        this.audit.log('bridge_started', {
+          mode: info.mode,
+          origin: info.origin,
+          httpsPort: info.httpsPort,
+          readOnly: this.readOnly,
+        });
+
+        return this.buildStatusSnapshot(await this.getTailscaleDetection(true));
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        await transport.stop().catch(() => undefined);
+        await httpServer.closeAll().catch(() => undefined);
+        this.httpServer = null;
+        this.transport = null;
+        this.transportInfo = null;
+        this.startedAt = null;
+        this.state = 'error';
+        this.lastError = message;
+        this.auth.clearPairingQr();
+        this.audit.log('bridge_start_failed', {
+          mode: requestedMode,
+          error: message,
+        });
+        throw err;
+      }
+    });
+  }
+
+  private async handleUnexpectedTransportExit(
+    exitedTransport: TransportProvider,
+    reason: string,
+  ): Promise<void> {
+    await this.runSerialized(async () => {
+      if (this.transport !== exitedTransport) {
+        return;
+      }
+      this.audit.log('transport_unexpected_exit', { reason });
+      this.auth.clearPairingQr();
+      const server = this.httpServer;
+      this.httpServer = null;
+      this.transport = null;
+      this.transportInfo = null;
+      this.startedAt = null;
+      this.state = 'error';
+      this.lastError = reason;
+      if (server) {
+        await server.closeAll(WS_CLOSE_CODES.BRIDGE_STOPPING, 'Transport disconnected');
+      }
+    });
+  }
+
+  async stop(params: ControlStopRequest = {}): Promise<BridgeStatus> {
+    return this.runSerialized(async () => {
+      await this.stopInternal(params);
+      return this.buildStatusSnapshot(await this.getTailscaleDetection(false));
+    });
+  }
+
+  private async stopInternal(params: ControlStopRequest): Promise<void> {
+    const wasRunning = this.state !== 'stopped' || this.httpServer !== null || this.transport !== null;
+    this.state = 'stopping';
+
+    if (params.revokeAll) {
+      const revokedIds = this.auth.revokeAll('desktop_stop');
+      this.httpServer?.disconnectDevices(revokedIds, 'Bridge stopped and sessions revoked');
+    }
+
+    this.auth.clearPairingQr();
+
+    const server = this.httpServer;
+    const transport = this.transport;
+    this.httpServer = null;
+    this.transport = null;
+    this.transportInfo = null;
+
+    if (server) {
+      await server.closeAll(WS_CLOSE_CODES.BRIDGE_STOPPING, 'Bridge stopping').catch(() => undefined);
+    }
+    if (transport) {
+      await transport.stop().catch(() => undefined);
+    }
+
+    this.state = 'stopped';
+    this.startedAt = null;
+    this.lastError = null;
+
+    if (wasRunning) {
+      this.audit.log('bridge_stopped', { revokeAll: Boolean(params.revokeAll) });
+    }
+  }
+
+  async regenerateQr(): Promise<BridgeStatus> {
+    return this.runSerialized(async () => {
+      if (this.state !== 'running' || !this.transportInfo) {
+        throw new Error('Bridge is not running; start the bridge before regenerating QR.');
+      }
+      this.auth.generatePairingQr(this.transportInfo.origin);
+      return this.buildStatusSnapshot(await this.getTailscaleDetection(false));
+    });
+  }
+
+  async setReadOnly(readOnly: boolean): Promise<BridgeStatus> {
+    return this.runSerialized(async () => {
+      this.readOnly = readOnly;
+      this.saveSettings();
+      this.httpServer?.broadcastBridgeSettings(readOnly);
+      this.audit.log('read_only_changed', { readOnly });
+      return this.buildStatusSnapshot(await this.getTailscaleDetection(false));
+    });
+  }
+
+  async revokeDevices(params: ControlRevokeDeviceRequest): Promise<BridgeStatus> {
+    return this.runSerialized(async () => {
+      const revokedIds = params.all
+        ? this.auth.revokeAll('desktop')
+        : params.deviceId
+          ? this.auth.revokeDevice(params.deviceId, 'desktop')
+          : [];
+      if (revokedIds.length > 0) {
+        this.httpServer?.disconnectDevices(revokedIds, 'Device revoked by desktop user');
+      }
+      return this.buildStatusSnapshot(await this.getTailscaleDetection(false));
+    });
+  }
+
+  async dispose(): Promise<void> {
+    await this.stop({ revokeAll: false });
+    await this.backend.dispose?.();
+  }
+}
+
+function isMainModule(): boolean {
+  if (process.execArgv.includes('--test') || process.env.NODE_TEST_CONTEXT) {
+    return false;
+  }
+  const argv1 = process.argv[1];
+  if (!argv1) {
+    return false;
+  }
+  try {
+    const selfPath = realpathSync(fileURLToPath(import.meta.url));
+    if (/\.test\.[cm]?[jt]s$/i.test(selfPath)) {
+      return false;
+    }
+    return selfPath === realpathSync(resolve(argv1));
+  } catch {
+    return false;
+  }
+}
+
+export async function runBridgeSidecar(): Promise<void> {
+  const dataDir = resolveBridgeDataDir();
+  ensurePrivateDir(dataDir);
+
+  const backend = createDesktopSyncBackend();
+  const controller = new BridgeController({
+    dataDir,
+    backend,
+    lsAddress: process.env.ANTIGRAVITY_LS_ADDRESS ?? null,
+  });
+
+  const controlApi = new ControlApiServer({
+    dataDir,
+    handler: controller,
+  });
+
+  const controlInfo = await controlApi.start();
+  console.error(
+    `[${SIDECAR_ID}] sidecar booted in STOPPED state (pid=${controlInfo.pid}, controlPort=${controlInfo.port}, dataDir=${dataDir})`,
+  );
+
+  let shuttingDown = false;
+  const shutdown = async (signal: string): Promise<void> => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.error(`[${SIDECAR_ID}] received ${signal}, shutting down cleanly...`);
+    try {
+      await controller.dispose();
+    } catch (err) {
+      console.error(`[${SIDECAR_ID}] controller dispose error:`, err);
+    }
+    try {
+      await controlApi.stop();
+    } catch (err) {
+      console.error(`[${SIDECAR_ID}] control API stop error:`, err);
+    }
+    process.exit(0);
+  };
+
+  process.on('SIGINT', () => {
+    void shutdown('SIGINT');
+  });
+  process.on('SIGTERM', () => {
+    void shutdown('SIGTERM');
+  });
+  process.on('SIGHUP', () => {
+    void shutdown('SIGHUP');
+  });
+  process.on('exit', () => {
+    controlApi.removeControlFileIfOwned();
+  });
+}
+
+if (isMainModule()) {
+  runBridgeSidecar().catch((err) => {
+    console.error(`[${SIDECAR_ID}] fatal startup error:`, err);
+    process.exit(1);
+  });
+}

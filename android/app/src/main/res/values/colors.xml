@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg_window">#F5F7FB</color>
+    <color name="surface">#FFFFFF</color>
+    <color name="surface_2">#EDF1F7</color>
+    <color name="border_subtle">#170F172A</color>
+    <color name="border_strong">#290F172A</color>
+
+    <color name="text_primary">#0F172A</color>
+    <color name="text_secondary">#475569</color>
+    <color name="text_muted">#64748B</color>
+
+    <color name="accent">#2563EB</color>
+    <color name="accent_soft">#1C2563EB</color>
+    <color name="accent_fg">#FFFFFF</color>
+
+    <color name="ok">#10B981</color>
+    <color name="ok_soft">#2410B981</color>
+    <color name="ok_fg">#047857</color>
+
+    <color name="warn">#D97706</color>
+    <color name="warn_soft">#24D97706</color>
+    <color name="warn_fg">#B45309</color>
+
+    <color name="danger">#DC2626</color>
+    <color name="danger_soft">#1CDC2626</color>
+    <color name="danger_border">#44DC2626</color>
+    <color name="danger_fg">#B91C1C</color>
+
+    <color name="neutral_soft">#140F172A</color>
+    <color name="code_bg">#F1F5F9</color>
+    <color name="code_text">#0F172A</color>
+    <color name="workspace_header_bg">#FFFFFF</color>
+</resources>

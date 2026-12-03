@@ -1,0 +1,734 @@
+import assert from 'node:assert/strict';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { request as httpRequest } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, it } from 'node:test';
+import { WebSocket } from 'ws';
+import {
+  CONTROL_AUTH_HEADER,
+  CONTROL_ROUTES,
+  CSRF_HEADER_NAME,
+  DATA_FILES,
+  ENV_ALLOW_LOOPBACK,
+  MOBILE_MESSAGE_TITLE,
+  MOBILE_ROUTES,
+  SESSION_COOKIE_NAME,
+  WS_CLOSE_CODES,
+  WS_PATH,
+} from '../../shared/protocol.js';
+import type {
+  BridgeStatus,
+  ControlApiResponse,
+  ConversationSummary,
+  MobileApiResponse,
+  PairExchangeResponse,
+  TranscriptEntry,
+  WsServerEvent,
+} from '../../shared/types.js';
+import type {
+  SessionBackend,
+  TranscriptSubscriptionListener,
+  TranscriptUpdateEvent,
+} from '../backends/types.js';
+import { ControlApiServer } from '../control-api.js';
+import { mapBackendError } from '../http-server.js';
+import { BridgeController } from '../index.js';
+
+interface RawHttpResult {
+  status: number;
+  headers: Record<string, string | string[] | undefined>;
+  body: string;
+}
+
+function rawHttp(options: {
+  port: number;
+  method?: string;
+  path: string;
+  headers?: Record<string, string>;
+  body?: string;
+}): Promise<RawHttpResult> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      {
+        hostname: '127.0.0.1',
+        port: options.port,
+        method: options.method ?? 'GET',
+        path: options.path,
+        headers: options.headers,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c: Buffer) => chunks.push(c));
+        res.on('end', () => {
+          resolve({
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            body: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+      },
+    );
+    req.on('error', reject);
+    if (options.body !== undefined) {
+      req.write(options.body);
+    }
+    req.end();
+  });
+}
+
+function createMockBackend() {
+  const sentMessages: Array<{ conversationId: string; content: string; title?: string }> = [];
+  const listeners = new Map<string, Set<TranscriptSubscriptionListener>>();
+
+  const sampleConv: ConversationSummary = {
+    id: 'conv-1',
+    projectId: 'proj-1',
+    projectName: 'Demo Project',
+    title: 'Smoke Test Chat',
+    summary: 'Testing mobile sync',
+    runState: 'RUN_STATE_IDLE',
+    createTime: '2026-12-03T00:00:00Z',
+    updateTime: '2026-12-03T00:01:00Z',
+    archived: false,
+    pinned: true,
+    starred: false,
+    tags: [],
+  };
+
+  const backend: SessionBackend = {
+    id: 'mock-desktop-sync',
+    name: 'Mock Desktop Sync',
+    capabilities: {
+      listProjects: true,
+      listConversations: true,
+      readTranscript: true,
+      liveStreaming: 'step',
+      createConversation: true,
+      sendMessage: true,
+      cancelTurn: false,
+      selectModelOnCreate: true,
+      switchModelMidThread: false,
+      readArtifacts: true,
+      readGitDiff: true,
+      toolApprovals: false,
+      interactiveQuestions: false,
+    },
+    async listProjects() {
+      return [
+        {
+          id: 'proj-1',
+          name: 'Demo Project',
+          folders: [{ uri: 'file:///tmp/demo', path: '/tmp/demo', isGit: true }],
+        },
+      ];
+    },
+    async listConversations() {
+      return { conversations: [sampleConv] };
+    },
+    async getConversation(id) {
+      return id === 'conv-1' ? sampleConv : null;
+    },
+    async getTranscript(id) {
+      const entry: TranscriptEntry = {
+        stepIndex: 0,
+        type: 'USER_INPUT',
+        source: 'USER_EXPLICIT',
+        role: 'user',
+        status: 'DONE',
+        createdAt: '2026-12-03T00:00:00Z',
+        content: 'Hello desktop',
+      };
+      return {
+        conversationId: id,
+        entries: [entry],
+        runState: sampleConv.runState,
+        totalCount: 1,
+        hasMore: false,
+      };
+    },
+    subscribeTranscript(conversationId, listener) {
+      let set = listeners.get(conversationId);
+      if (!set) {
+        set = new Set();
+        listeners.set(conversationId, set);
+      }
+      set.add(listener);
+      return () => {
+        set?.delete(listener);
+      };
+    },
+    async createConversation(req) {
+      return {
+        ...sampleConv,
+        id: 'conv-created',
+        title: req.title ?? 'New Mobile Chat',
+        summary: req.prompt,
+      };
+    },
+    async sendMessage(conversationId, content, options) {
+      sentMessages.push({ conversationId, content, title: options?.title });
+      return {
+        conversationId,
+        delivered: true,
+        sentAt: new Date().toISOString(),
+      };
+    },
+    async listArtifacts() {
+      return [
+        {
+          name: 'plan.md',
+          relativePath: 'plan.md',
+          sizeBytes: 12,
+          updatedAt: '2026-12-03T00:00:00Z',
+          mimeType: 'text/markdown',
+          isMarkdown: true,
+          isImage: false,
+        },
+      ];
+    },
+    async readArtifact(_id, relPath) {
+      if (relPath.includes('..')) {
+        const err = new Error('Path traversal denied');
+        throw err;
+      }
+      return {
+        artifact: {
+          name: 'plan.md',
+          relativePath: relPath,
+          sizeBytes: 12,
+          updatedAt: '2026-12-03T00:00:00Z',
+          mimeType: 'text/markdown',
+          isMarkdown: true,
+          isImage: false,
+        },
+        content: '# Test Plan\n',
+        encoding: 'utf8',
+      };
+    },
+    async getGitDiff(projectId) {
+      if (projectId === 'outside-of-project') {
+        throw new Error('Project not found: outside-of-project');
+      }
+      return {
+        projectId,
+        projectName: 'Demo Project',
+        generatedAt: new Date().toISOString(),
+        folders: [
+          {
+            folderPath: '/tmp/demo',
+            branch: 'main',
+            headCommit: 'abc1234',
+            clean: false,
+            files: [
+              {
+                path: 'README.md',
+                status: 'M',
+                staged: false,
+                unstaged: true,
+                untracked: false,
+              },
+            ],
+            diff: '+hello\n',
+            truncated: false,
+          },
+        ],
+      };
+    },
+  };
+
+  function emitTranscript(event: TranscriptUpdateEvent) {
+    const set = listeners.get(event.conversationId);
+    if (!set) return;
+    for (const listener of set) {
+      listener(event);
+    }
+  }
+
+  return { backend, sentMessages, emitTranscript };
+}
+
+function nextWsMessage(ws: WebSocket): Promise<WsServerEvent> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Timed out waiting for WS message')), 4000);
+    ws.once('message', (data) => {
+      clearTimeout(timer);
+      resolve(JSON.parse(data.toString('utf8')) as WsServerEvent);
+    });
+  });
+}
+
+describe('bridge end-to-end: Control API + Mobile HTTP/WS security + pairing + live push + revoke', () => {
+  it('enforces Host/Origin/CSRF/ReadOnly and completes full pair -> API -> WS -> revoke -> stop lifecycle', async () => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'agy-mobile-e2e-'));
+    const dataDir = join(tmpRoot, 'data');
+    const mobileUiDir = join(tmpRoot, 'mobile-ui');
+    mkdirSync(join(mobileUiDir, 'assets'), { recursive: true });
+    writeFileSync(join(mobileUiDir, 'index.html'), '<!doctype html><html><body>PWA</body></html>');
+    writeFileSync(join(mobileUiDir, 'assets', 'app.js'), 'console.log("ok");');
+
+    const { backend, sentMessages, emitTranscript } = createMockBackend();
+    const controller = new BridgeController({
+      dataDir,
+      backend,
+      mobileUiDir,
+      env: { ...process.env, [ENV_ALLOW_LOOPBACK]: '1' },
+      detectTailscaleFn: async () => ({
+        available: true,
+        binaryPath: '/Applications/Tailscale.app/Contents/MacOS/Tailscale',
+        dnsName: 'test-mac.tail.ts.net',
+        nodeName: 'test-mac',
+        tailscaleIp: '100.64.0.10',
+        certDomains: ['test-mac.tail.ts.net'],
+        error: null,
+      }),
+    });
+    const controlApi = new ControlApiServer({ dataDir, handler: controller });
+
+    try {
+      const controlInfo = await controlApi.start();
+      const controlFile = join(dataDir, DATA_FILES.CONTROL_INFO);
+      assert.equal(existsSync(controlFile), true);
+      assert.equal(statSync(controlFile).mode & 0o777, 0o600);
+
+      // Control API rejects missing token (401) and bad Host (421).
+      const unauthControl = await rawHttp({
+        port: controlInfo.port,
+        path: CONTROL_ROUTES.STATUS,
+      });
+      assert.equal(unauthControl.status, 401);
+
+      const badHostControl = await rawHttp({
+        port: controlInfo.port,
+        path: CONTROL_ROUTES.STATUS,
+        headers: {
+          Host: 'evil.example.com',
+          [CONTROL_AUTH_HEADER]: controlInfo.token,
+        },
+      });
+      assert.equal(badHostControl.status, 421);
+
+      // Boots in STOPPED state.
+      const statusBefore = await rawHttp({
+        port: controlInfo.port,
+        path: CONTROL_ROUTES.STATUS,
+        headers: { [CONTROL_AUTH_HEADER]: controlInfo.token },
+      });
+      assert.equal(statusBefore.status, 200);
+      const statusBeforeJson = JSON.parse(statusBefore.body) as ControlApiResponse<BridgeStatus>;
+      assert.equal(statusBeforeJson.ok, true);
+      if (!statusBeforeJson.ok) return;
+      assert.equal(statusBeforeJson.data.state, 'stopped');
+      assert.equal(statusBeforeJson.data.pairing, null);
+
+      // Start bridge in loopback test mode via Control API.
+      const startRes = await rawHttp({
+        port: controlInfo.port,
+        method: 'POST',
+        path: CONTROL_ROUTES.START,
+        headers: {
+          [CONTROL_AUTH_HEADER]: controlInfo.token,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ mode: 'loopback' }),
+      });
+      assert.equal(startRes.status, 200);
+      const startJson = JSON.parse(startRes.body) as ControlApiResponse<BridgeStatus>;
+      assert.equal(startJson.ok, true);
+      if (!startJson.ok) return;
+      assert.equal(startJson.data.state, 'running');
+      assert.ok(startJson.data.transport);
+      assert.ok(startJson.data.pairing);
+
+      const { localPort, host, origin, wsUrl } = startJson.data.transport;
+      const pairUrl = startJson.data.pairing.pairUrl;
+      const pairCode = pairUrl.split('#c=')[1] ?? '';
+      assert.ok(pairCode.length >= 40);
+
+      // Mobile HTTP security checks: Host 421, Origin 403, minimal /health, CSP headers.
+      const badHost = await rawHttp({
+        port: localPort,
+        path: MOBILE_ROUTES.HEALTH,
+        headers: { Host: 'rebind.attacker.test' },
+      });
+      assert.equal(badHost.status, 421);
+
+      const healthRes = await rawHttp({
+        port: localPort,
+        path: MOBILE_ROUTES.HEALTH,
+        headers: { Host: host },
+      });
+      assert.equal(healthRes.status, 200);
+      assert.deepEqual(JSON.parse(healthRes.body), { ok: true });
+      assert.equal(healthRes.headers['referrer-policy'], 'no-referrer');
+      assert.equal(healthRes.headers['x-content-type-options'], 'nosniff');
+      assert.equal(healthRes.headers['cache-control'], 'no-store');
+      assert.match(String(healthRes.headers['content-security-policy']), new RegExp(wsUrl.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+      assert.equal(healthRes.headers['access-control-allow-origin'], undefined);
+
+      // Static PWA serving & path traversal check.
+      const pairPageRes = await rawHttp({
+        port: localPort,
+        path: MOBILE_ROUTES.PAIR_PAGE,
+        headers: { Host: host },
+      });
+      assert.equal(pairPageRes.status, 200);
+      assert.match(pairPageRes.body, /PWA/);
+      assert.equal(pairPageRes.headers['cache-control'], 'no-store');
+
+      const assetRes = await rawHttp({
+        port: localPort,
+        path: '/assets/app.js',
+        headers: { Host: host },
+      });
+      assert.equal(assetRes.status, 200);
+      assert.ok(assetRes.headers.etag);
+
+      const traversalRes = await rawHttp({
+        port: localPort,
+        path: '/%2e%2e/%2e%2e/etc/passwd',
+        headers: { Host: host },
+      });
+      assert.equal(traversalRes.status, 403);
+
+      // POST /api/pair/exchange without Origin -> 403.
+      const badOriginPair = await rawHttp({
+        port: localPort,
+        method: 'POST',
+        path: MOBILE_ROUTES.PAIR_EXCHANGE,
+        headers: {
+          Host: host,
+          Origin: 'https://evil.example',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ code: pairCode }),
+      });
+      assert.equal(badOriginPair.status, 403);
+
+      // Unauthenticated GET /api/session/me -> 401.
+      const unauthMe = await rawHttp({
+        port: localPort,
+        path: MOBILE_ROUTES.SESSION_ME,
+        headers: { Host: host },
+      });
+      assert.equal(unauthMe.status, 401);
+
+      // Genuine pairing redemption.
+      const pairRes = await rawHttp({
+        port: localPort,
+        method: 'POST',
+        path: MOBILE_ROUTES.PAIR_EXCHANGE,
+        headers: {
+          Host: host,
+          Origin: origin,
+          'Content-Type': 'application/json',
+          'User-Agent': 'iPhone Safari Test',
+          'Tailscale-User-Login': 'alice@github',
+        },
+        body: JSON.stringify({ code: pairCode, deviceName: 'Test Phone' }),
+      });
+      assert.equal(pairRes.status, 200);
+      const setCookieRaw = pairRes.headers['set-cookie'];
+      const setCookie = Array.isArray(setCookieRaw) ? setCookieRaw[0] ?? '' : setCookieRaw ?? '';
+      assert.ok(setCookie.startsWith(`${SESSION_COOKIE_NAME}=`));
+      assert.ok(setCookie.includes('HttpOnly'));
+      assert.ok(setCookie.includes('SameSite=Strict'));
+      const cookiePair = setCookie.split(';')[0] ?? '';
+
+      const pairJson = JSON.parse(pairRes.body) as MobileApiResponse<PairExchangeResponse>;
+      assert.equal(pairJson.ok, true);
+      if (!pairJson.ok) return;
+      const { csrfToken, device } = pairJson.data;
+      assert.equal(device.tailscaleUser, 'alice@github');
+
+      // Single-use burn verified over HTTP.
+      const replayRes = await rawHttp({
+        port: localPort,
+        method: 'POST',
+        path: MOBILE_ROUTES.PAIR_EXCHANGE,
+        headers: {
+          Host: host,
+          Origin: origin,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ code: pairCode }),
+      });
+      assert.equal(replayRes.status, 401);
+
+      // Authenticated read endpoints.
+      for (const apiPath of [
+        MOBILE_ROUTES.SESSION_ME,
+        MOBILE_ROUTES.PROJECTS,
+        MOBILE_ROUTES.CONVERSATIONS,
+        '/api/conversations/conv-1',
+        '/api/conversations/conv-1/transcript',
+        '/api/conversations/conv-1/artifacts',
+        '/api/conversations/conv-1/artifacts/content?path=plan.md',
+        '/api/projects/proj-1/git-diff',
+      ]) {
+        const res = await rawHttp({
+          port: localPort,
+          path: apiPath,
+          headers: { Host: host, Cookie: cookiePair },
+        });
+        assert.equal(res.status, 200, `Expected 200 for ${apiPath}, got ${res.status}: ${res.body}`);
+      }
+
+      // Error classification over HTTP: "Project not found: outside-of-project" -> 404, path traversal -> 403.
+      const missingProjRes = await rawHttp({
+        port: localPort,
+        path: '/api/projects/outside-of-project/git-diff',
+        headers: { Host: host, Cookie: cookiePair },
+      });
+      assert.equal(missingProjRes.status, 404);
+      assert.equal(JSON.parse(missingProjRes.body).code, 'NOT_FOUND');
+
+      const artifactTraversalRes = await rawHttp({
+        port: localPort,
+        path: '/api/conversations/conv-1/artifacts/content?path=..%2Fsecret.txt',
+        headers: { Host: host, Cookie: cookiePair },
+      });
+      assert.equal(artifactTraversalRes.status, 403);
+      assert.equal(JSON.parse(artifactTraversalRes.body).code, 'FORBIDDEN');
+
+      // Mutating route WITHOUT CSRF header -> 403 INVALID_CSRF.
+      const noCsrf = await rawHttp({
+        port: localPort,
+        method: 'POST',
+        path: '/api/conversations/conv-1/messages',
+        headers: {
+          Host: host,
+          Origin: origin,
+          Cookie: cookiePair,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ content: 'No CSRF' }),
+      });
+      assert.equal(noCsrf.status, 403);
+      assert.equal(JSON.parse(noCsrf.body).code, 'INVALID_CSRF');
+
+      // Mutating route WITH CSRF header -> 200 and forwards MOBILE_MESSAGE_TITLE.
+      const okSend = await rawHttp({
+        port: localPort,
+        method: 'POST',
+        path: '/api/conversations/conv-1/messages',
+        headers: {
+          Host: host,
+          Origin: origin,
+          Cookie: cookiePair,
+          [CSRF_HEADER_NAME]: csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ content: 'Ping from phone' }),
+      });
+      assert.equal(okSend.status, 200);
+      assert.equal(sentMessages.length, 1);
+      assert.equal(sentMessages[0]?.content, 'Ping from phone');
+      assert.equal(sentMessages[0]?.title, MOBILE_MESSAGE_TITLE);
+
+      // WS rejects bad Origin (403) and missing cookie (401).
+      await assert.rejects(
+        () =>
+          new Promise<void>((resolve, reject) => {
+            const wsBad = new WebSocket(`ws://${host}${WS_PATH}`, {
+              headers: { Origin: 'https://evil.example', Cookie: cookiePair },
+            });
+            wsBad.on('open', () => resolve());
+            wsBad.on('unexpected-response', (_req, res) => {
+              reject(new Error(`HTTP ${res.statusCode}`));
+            });
+          }),
+        /HTTP 403/,
+      );
+
+      await assert.rejects(
+        () =>
+          new Promise<void>((resolve, reject) => {
+            const wsNoAuth = new WebSocket(`ws://${host}${WS_PATH}`, {
+              headers: { Origin: origin },
+            });
+            wsNoAuth.on('open', () => resolve());
+            wsNoAuth.on('unexpected-response', (_req, res) => {
+              reject(new Error(`HTTP ${res.statusCode}`));
+            });
+          }),
+        /HTTP 401/,
+      );
+
+      // Connect legitimate WS -> hello -> ping/pong -> subscribe -> live push -> readOnly broadcast -> revoke 4002.
+      const ws = new WebSocket(`ws://${host}${WS_PATH}`, {
+        headers: { Origin: origin, Cookie: cookiePair },
+      });
+      const helloPromise = nextWsMessage(ws);
+      await new Promise<void>((resolve, reject) => {
+        ws.once('open', () => resolve());
+        ws.once('error', reject);
+      });
+      const hello = await helloPromise;
+      assert.equal(hello.type, 'hello');
+      if (hello.type === 'hello') {
+        assert.equal(hello.deviceId, device.deviceId);
+        assert.equal(hello.readOnly, false);
+      }
+
+      const pongPromise = nextWsMessage(ws);
+      ws.send(JSON.stringify({ type: 'ping', ts: 12345 }));
+      const pong = await pongPromise;
+      assert.deepEqual(pong, { type: 'pong', ts: 12345 });
+
+      ws.send(JSON.stringify({ type: 'subscribe', conversationId: 'conv-1', afterStepIndex: 0 }));
+      await new Promise((r) => setTimeout(r, 30));
+
+      const entriesPromise = nextWsMessage(ws);
+      emitTranscript({
+        conversationId: 'conv-1',
+        runState: 'RUN_STATE_RUNNING',
+        entries: [
+          {
+            stepIndex: 1,
+            type: 'PLANNER_RESPONSE',
+            source: 'MODEL',
+            role: 'assistant',
+            status: 'DONE',
+            createdAt: new Date().toISOString(),
+            content: 'Live reply from desktop!',
+          },
+        ],
+      });
+      const entriesEvent = await entriesPromise;
+      assert.equal(entriesEvent.type, 'transcript_entries');
+      if (entriesEvent.type === 'transcript_entries') {
+        assert.equal(entriesEvent.entries[0]?.content, 'Live reply from desktop!');
+      }
+
+      // Toggle read-only via Control API -> WS broadcasts bridge_settings & mutating routes return 403 READ_ONLY.
+      const roEventPromise = nextWsMessage(ws);
+      const roRes = await rawHttp({
+        port: controlInfo.port,
+        method: 'POST',
+        path: CONTROL_ROUTES.SET_READ_ONLY,
+        headers: {
+          [CONTROL_AUTH_HEADER]: controlInfo.token,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ readOnly: true }),
+      });
+      assert.equal(roRes.status, 200);
+      const roEvent = await roEventPromise;
+      assert.deepEqual(roEvent, { type: 'bridge_settings', readOnly: true });
+
+      for (const reqSpec of [
+        { method: 'POST', path: MOBILE_ROUTES.CONVERSATIONS, body: { prompt: 'blocked' } },
+        { method: 'PATCH', path: '/api/conversations/conv-1', body: { title: 'blocked' } },
+        { method: 'POST', path: '/api/conversations/conv-1/messages', body: { content: 'blocked' } },
+      ]) {
+        const blockedRes = await rawHttp({
+          port: localPort,
+          method: reqSpec.method,
+          path: reqSpec.path,
+          headers: {
+            Host: host,
+            Origin: origin,
+            Cookie: cookiePair,
+            [CSRF_HEADER_NAME]: csrfToken,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(reqSpec.body),
+        });
+        assert.equal(blockedRes.status, 403);
+        assert.equal(JSON.parse(blockedRes.body).code, 'READ_ONLY');
+      }
+
+      // Revoke device via Control API -> WS receives revoked + closes with 4002.
+      const revokedMsgPromise = nextWsMessage(ws);
+      const closeCodePromise = new Promise<number>((resolve) => {
+        ws.once('close', (code) => resolve(code));
+      });
+      const revokeRes = await rawHttp({
+        port: controlInfo.port,
+        method: 'POST',
+        path: CONTROL_ROUTES.REVOKE_DEVICE,
+        headers: {
+          [CONTROL_AUTH_HEADER]: controlInfo.token,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ deviceId: device.deviceId }),
+      });
+      assert.equal(revokeRes.status, 200);
+
+      const revokedMsg = await revokedMsgPromise;
+      assert.equal(revokedMsg.type, 'revoked');
+      const closeCode = await closeCodePromise;
+      assert.equal(closeCode, WS_CLOSE_CODES.REVOKED);
+
+      // Revoked cookie immediately rejected with 401.
+      const afterRevokeMe = await rawHttp({
+        port: localPort,
+        path: MOBILE_ROUTES.SESSION_ME,
+        headers: { Host: host, Cookie: cookiePair },
+      });
+      assert.equal(afterRevokeMe.status, 401);
+
+      // Stop bridge cleanly via Control API.
+      const stopRes = await rawHttp({
+        port: controlInfo.port,
+        method: 'POST',
+        path: CONTROL_ROUTES.STOP,
+        headers: {
+          [CONTROL_AUTH_HEADER]: controlInfo.token,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({}),
+      });
+      assert.equal(stopRes.status, 200);
+      const stopJson = JSON.parse(stopRes.body) as ControlApiResponse<BridgeStatus>;
+      assert.equal(stopJson.ok, true);
+      if (stopJson.ok) {
+        assert.equal(stopJson.data.state, 'stopped');
+        assert.equal(stopJson.data.pairing, null);
+      }
+
+      // Verify audit log recorded events without leaking secrets.
+      const auditContent = readFileSync(join(dataDir, DATA_FILES.AUDIT_LOG), 'utf8');
+      assert.ok(auditContent.includes('bridge_started'));
+      assert.ok(auditContent.includes('pair_succeeded'));
+      assert.ok(auditContent.includes('device_revoked'));
+      assert.ok(auditContent.includes('bridge_stopped'));
+      assert.equal(auditContent.includes(pairCode), false);
+      assert.equal(auditContent.includes(csrfToken), false);
+    } finally {
+      await controller.dispose();
+      await controlApi.stop();
+      assert.equal(existsSync(join(dataDir, DATA_FILES.CONTROL_INFO)), false);
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('maps "Project not found: outside-of-project" to 404 while keeping path traversal errors at 403', () => {
+    const notFound = mapBackendError(new Error('Project not found: outside-of-project'));
+    assert.equal(notFound.status, 404);
+    assert.equal(notFound.code, 'NOT_FOUND');
+
+    for (const msg of [
+      'Path traversal denied',
+      'Artifact path escapes conversation directory',
+      'Artifact symlink escapes conversation directory',
+      'Absolute artifact paths are not allowed',
+      'Disallowed path segment in artifact path: ".system_generated"',
+      'Resolved path is outside allowed directory',
+      'Target lies outside brain dir',
+    ]) {
+      const forbidden = mapBackendError(new Error(msg));
+      assert.equal(forbidden.status, 403, `Expected 403 for "${msg}"`);
+      assert.equal(forbidden.code, 'FORBIDDEN');
+    }
+  });
+});

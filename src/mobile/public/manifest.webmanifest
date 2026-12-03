@@ -1,0 +1,19 @@
+{
+  "name": "Antigravity Mobile Connect",
+  "short_name": "AGY Mobile",
+  "description": "扫码直连桌面端 Antigravity，随时查看对话进度、产出物与代码变更。",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0b0e14",
+  "theme_color": "#0b0e14",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

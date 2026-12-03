@@ -1,0 +1,1519 @@
+import {
+  createReadStream,
+  existsSync,
+  fstatSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+} from 'node:fs';
+import {
+  createServer,
+  type IncomingMessage,
+  type Server,
+  type ServerResponse,
+} from 'node:http';
+import type { Duplex } from 'node:stream';
+import { dirname, extname, join, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { WebSocket, WebSocketServer } from 'ws';
+import {
+  CSRF_HEADER_NAME,
+  MOBILE_MESSAGE_TITLE,
+  MOBILE_ROUTES,
+  SECURITY,
+  WS_CLOSE_CODES,
+  WS_HEARTBEAT_INTERVAL_MS,
+  WS_MAX_CONNECTIONS,
+  WS_MAX_PAYLOAD_BYTES,
+  WS_PATH,
+} from '../shared/protocol.js';
+import type {
+  ConversationRunState,
+  ConversationSummary,
+  CreateConversationRequest,
+  MobileApiResponse,
+  PairExchangeRequest,
+  PairExchangeResponse,
+  SendMessageRequest,
+  SessionMeResponse,
+  TransportInfo,
+  WsClientEvent,
+  WsServerEvent,
+} from '../shared/types.js';
+import type {
+  GetTranscriptOptions,
+  ListConversationsOptions,
+  SessionBackend,
+} from './backends/types.js';
+import {
+  buildClearSessionCookie,
+  buildSessionCookie,
+  type AuthManager,
+} from './auth.js';
+import {
+  APP_UPDATE_APK_MIME_TYPE,
+  APP_UPDATE_DOWNLOAD_FILENAME,
+  resolveDefaultUpdatesDataDir,
+  resolvePublishedAppUpdate,
+  toAppUpdateLatestResponse,
+} from './updates.js';
+
+const MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
+  '.txt': 'text/plain; charset=utf-8',
+};
+
+const MUTATING_METHODS = new Set(['POST', 'PATCH', 'PUT', 'DELETE']);
+
+type BackendWithOptionalUpdate = SessionBackend & {
+  updateConversation?: (
+    conversationId: string,
+    patch: Record<string, unknown>,
+  ) => Promise<ConversationSummary | null>;
+};
+
+interface ActiveWsClient {
+  ws: WebSocket;
+  deviceId: string;
+  isAlive: boolean;
+  subscriptions: Map<
+    string,
+    { unsubscribe: () => void; lastRunState: ConversationRunState | null }
+  >;
+}
+
+export interface MobileHttpServerOptions {
+  backend: SessionBackend;
+  auth: AuthManager;
+  getTransport: () => TransportInfo | null;
+  isReadOnly: () => boolean;
+  dataDir?: string;
+  mobileUiDir?: string;
+  heartbeatIntervalMs?: number;
+}
+
+class HttpRequestError extends Error {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export function resolveDefaultMobileUiDir(): string {
+  if (process.env.AGY_MOBILE_UI_DIR) {
+    return resolve(process.env.AGY_MOBILE_UI_DIR);
+  }
+  const moduleDir = dirname(fileURLToPath(import.meta.url));
+  const bundledDir = resolve(moduleDir, 'mobile-ui');
+  if (existsSync(bundledDir)) {
+    return bundledDir;
+  }
+  return resolve(moduleDir, '../../plugin/dist/mobile-ui');
+}
+
+function getSingleHeader(
+  req: IncomingMessage,
+  name: string,
+): string | undefined {
+  const val = req.headers[name.toLowerCase()];
+  if (Array.isArray(val)) {
+    return val[0];
+  }
+  return typeof val === 'string' ? val : undefined;
+}
+
+function extractClientIp(req: IncomingMessage): string {
+  const xff = getSingleHeader(req, 'x-forwarded-for');
+  if (xff) {
+    const first = xff.split(',')[0]?.trim();
+    if (first && first.length > 0) {
+      return first;
+    }
+  }
+  return req.socket.remoteAddress ?? '127.0.0.1';
+}
+
+function extractTailscaleUser(req: IncomingMessage): string | undefined {
+  const login = getSingleHeader(req, 'tailscale-user-login')?.trim();
+  return login && login.length > 0 ? login : undefined;
+}
+
+function buildSecurityHeaders(
+  transport: TransportInfo | null,
+  noStore: boolean,
+): Record<string, string> {
+  const connectSrc = transport ? `'self' ${transport.wsUrl}` : `'self' ws: wss:`;
+  const headers: Record<string, string> = {
+    'Content-Security-Policy':
+      `default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; connect-src ${connectSrc}; frame-ancestors 'none'`,
+    'Referrer-Policy': 'no-referrer',
+    'X-Content-Type-Options': 'nosniff',
+  };
+  if (noStore) {
+    headers['Cache-Control'] = 'no-store';
+  }
+  return headers;
+}
+
+function sendJson<T>(
+  res: ServerResponse,
+  status: number,
+  body: MobileApiResponse<T> | { ok: true },
+  transport: TransportInfo | null,
+  extraHeaders: Record<string, string> = {},
+): void {
+  const payload = JSON.stringify(body);
+  res.writeHead(status, {
+    ...buildSecurityHeaders(transport, true),
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': String(Buffer.byteLength(payload)),
+    ...extraHeaders,
+  });
+  res.end(payload);
+}
+
+function rejectUpgrade(socket: Duplex, status: number, reason: string): void {
+  try {
+    socket.write(
+      `HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`,
+    );
+  } catch {
+    // ignore write failure
+  }
+  socket.destroy();
+}
+
+async function readJsonBody(
+  req: IncomingMessage,
+  maxBytes: number,
+): Promise<Record<string, unknown>> {
+  return new Promise((resolveBody, rejectBody) => {
+    let total = 0;
+    const chunks: Buffer[] = [];
+    let settled = false;
+
+    const finishErr = (err: Error): void => {
+      if (settled) return;
+      settled = true;
+      rejectBody(err);
+    };
+
+    req.on('data', (chunk: Buffer) => {
+      if (settled) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        req.pause();
+        finishErr(
+          new HttpRequestError(
+            413,
+            'PAYLOAD_TOO_LARGE',
+            `Request body exceeds limit of ${maxBytes} bytes.`,
+          ),
+        );
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      if (total === 0) {
+        resolveBody({});
+        return;
+      }
+      try {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown;
+        if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          rejectBody(
+            new HttpRequestError(400, 'INVALID_JSON', 'Request body must be a JSON object.'),
+          );
+          return;
+        }
+        resolveBody(parsed as Record<string, unknown>);
+      } catch {
+        rejectBody(
+          new HttpRequestError(400, 'INVALID_JSON', 'Malformed JSON request body.'),
+        );
+      }
+    });
+
+    req.on('error', (err) => {
+      finishErr(err);
+    });
+  });
+}
+
+function safeDecodeSegment(raw: string): string {
+  try {
+    const decoded = decodeURIComponent(raw);
+    if (!decoded || decoded.includes('\0') || decoded.includes('/') || decoded.includes('\\')) {
+      throw new HttpRequestError(400, 'INVALID_PARAM', 'Invalid path parameter.');
+    }
+    return decoded;
+  } catch (err) {
+    if (err instanceof HttpRequestError) throw err;
+    throw new HttpRequestError(400, 'INVALID_PARAM', 'Malformed URL encoding.');
+  }
+}
+
+function parseOptionalInt(
+  raw: string | null,
+  min: number,
+  max: number,
+): number | undefined {
+  if (raw === null || raw.trim() === '') return undefined;
+  const n = Number(raw);
+  if (!Number.isInteger(n)) {
+    throw new HttpRequestError(400, 'INVALID_QUERY', `Invalid integer parameter: ${raw}`);
+  }
+  return Math.max(min, Math.min(max, n));
+}
+
+export function mapBackendError(err: unknown): HttpRequestError {
+  if (err instanceof HttpRequestError) {
+    return err;
+  }
+  const message = err instanceof Error ? err.message : String(err);
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code ?? '')
+      : '';
+  const lower = message.toLowerCase();
+
+  if (
+    code === 'FORBIDDEN' ||
+    code === 'EACCES' ||
+    lower.includes('path traversal') ||
+    lower.includes('escapes') ||
+    lower.includes('disallowed path') ||
+    lower.includes('paths are not allowed') ||
+    lower.includes('outside allowed') ||
+    lower.includes('outside brain') ||
+    lower.includes('outside conversation')
+  ) {
+    return new HttpRequestError(403, 'FORBIDDEN', message);
+  }
+  if (code === 'ENOENT' || code === 'NOT_FOUND' || lower.includes('not found')) {
+    return new HttpRequestError(404, 'NOT_FOUND', message);
+  }
+  if (code === 'PAYLOAD_TOO_LARGE' || lower.includes('too large') || lower.includes('exceeds')) {
+    return new HttpRequestError(413, 'PAYLOAD_TOO_LARGE', message);
+  }
+  if (code === 'INVALID_ARGUMENT' || lower.includes('invalid')) {
+    return new HttpRequestError(400, 'BAD_REQUEST', message);
+  }
+  return new HttpRequestError(500, 'INTERNAL_ERROR', message || 'Internal server error');
+}
+
+export class MobileHttpServer {
+  private readonly backend: BackendWithOptionalUpdate;
+  private readonly auth: AuthManager;
+  private readonly getTransport: () => TransportInfo | null;
+  private readonly isReadOnly: () => boolean;
+  private readonly dataDir: string;
+  private readonly mobileUiDir: string;
+  private readonly heartbeatIntervalMs: number;
+
+  private readonly server: Server;
+  private readonly wss: WebSocketServer;
+  private readonly clients = new Map<WebSocket, ActiveWsClient>();
+  private heartbeatTimer: NodeJS.Timeout | null = null;
+  private localPort: number | null = null;
+
+  constructor(options: MobileHttpServerOptions) {
+    this.backend = options.backend;
+    this.auth = options.auth;
+    this.getTransport = options.getTransport;
+    this.isReadOnly = options.isReadOnly;
+    this.dataDir = options.dataDir
+      ? resolve(options.dataDir)
+      : resolveDefaultUpdatesDataDir();
+    this.mobileUiDir = options.mobileUiDir
+      ? resolve(options.mobileUiDir)
+      : resolveDefaultMobileUiDir();
+    this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? WS_HEARTBEAT_INTERVAL_MS;
+
+    this.wss = new WebSocketServer({
+      noServer: true,
+      maxPayload: WS_MAX_PAYLOAD_BYTES,
+    });
+
+    this.server = createServer((req, res) => {
+      void this.handleHttpRequest(req, res).catch((err) => {
+        const mapped = mapBackendError(err);
+        if (!res.headersSent) {
+          sendJson(
+            res,
+            mapped.status,
+            { ok: false, error: mapped.message, code: mapped.code },
+            this.getTransport(),
+          );
+        } else {
+          res.end();
+        }
+      });
+    });
+
+    this.server.on('upgrade', (req, socket, head) => {
+      this.handleUpgrade(req, socket, head);
+    });
+  }
+
+  async listen(): Promise<number> {
+    if (this.localPort !== null) {
+      return this.localPort;
+    }
+    await new Promise<void>((resolveListen, rejectListen) => {
+      this.server.once('error', rejectListen);
+      this.server.listen(0, '127.0.0.1', () => {
+        this.server.off('error', rejectListen);
+        resolveListen();
+      });
+    });
+
+    const address = this.server.address();
+    if (!address || typeof address === 'string') {
+      throw new Error('Failed to obtain local TCP port for MobileHttpServer');
+    }
+    this.localPort = address.port;
+    this.startHeartbeat();
+    return this.localPort;
+  }
+
+  getLocalPort(): number | null {
+    return this.localPort;
+  }
+
+  getActiveWsCount(): number {
+    return this.clients.size;
+  }
+
+  getConnectedDeviceCounts(): Map<string, number> {
+    const counts = new Map<string, number>();
+    for (const client of this.clients.values()) {
+      counts.set(client.deviceId, (counts.get(client.deviceId) ?? 0) + 1);
+    }
+    return counts;
+  }
+
+  broadcastBridgeSettings(readOnly: boolean): void {
+    const payload = JSON.stringify({
+      type: 'bridge_settings',
+      readOnly,
+    } satisfies WsServerEvent);
+    for (const client of this.clients.values()) {
+      if (client.ws.readyState === WebSocket.OPEN) {
+        try {
+          client.ws.send(payload);
+        } catch {
+          // ignore send errors on closing sockets
+        }
+      }
+    }
+  }
+
+  disconnectDevices(deviceIds: string[], reason = 'Device revoked'): void {
+    if (deviceIds.length === 0) return;
+    const idSet = new Set(deviceIds);
+    const eventPayload = JSON.stringify({
+      type: 'revoked',
+      reason,
+    } satisfies WsServerEvent);
+
+    for (const client of this.clients.values()) {
+      if (!idSet.has(client.deviceId)) continue;
+      this.cleanupClientSubscriptions(client);
+      try {
+        if (client.ws.readyState === WebSocket.OPEN) {
+          client.ws.send(eventPayload);
+        }
+      } catch {
+        // ignore
+      }
+      try {
+        client.ws.close(WS_CLOSE_CODES.REVOKED, reason.slice(0, 120));
+      } catch {
+        client.ws.terminate();
+      }
+    }
+  }
+
+  async closeAll(
+    closeCode: number = WS_CLOSE_CODES.BRIDGE_STOPPING,
+    reason = 'Bridge stopping',
+  ): Promise<void> {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+
+    for (const client of this.clients.values()) {
+      this.cleanupClientSubscriptions(client);
+      try {
+        client.ws.close(closeCode, reason.slice(0, 120));
+      } catch {
+        client.ws.terminate();
+      }
+    }
+    this.clients.clear();
+
+    await new Promise<void>((resolveWss) => {
+      this.wss.close(() => resolveWss());
+    });
+
+    if (this.localPort !== null) {
+      this.localPort = null;
+      await new Promise<void>((resolveClose) => {
+        this.server.close(() => resolveClose());
+        this.server.closeAllConnections?.();
+      });
+    }
+  }
+
+  private startHeartbeat(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+    }
+    this.heartbeatTimer = setInterval(() => {
+      for (const client of this.clients.values()) {
+        if (!client.isAlive) {
+          this.cleanupClientSubscriptions(client);
+          client.ws.terminate();
+          this.clients.delete(client.ws);
+          continue;
+        }
+        client.isAlive = false;
+        try {
+          client.ws.ping();
+        } catch {
+          client.ws.terminate();
+        }
+      }
+    }, this.heartbeatIntervalMs);
+    this.heartbeatTimer.unref?.();
+  }
+
+  private cleanupClientSubscriptions(client: ActiveWsClient): void {
+    for (const sub of client.subscriptions.values()) {
+      try {
+        sub.unsubscribe();
+      } catch {
+        // ignore
+      }
+    }
+    client.subscriptions.clear();
+  }
+
+  private sendWsEvent(ws: WebSocket, event: WsServerEvent): void {
+    if (ws.readyState !== WebSocket.OPEN) return;
+    try {
+      ws.send(JSON.stringify(event));
+    } catch {
+      // ignore closed socket
+    }
+  }
+
+  private handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
+    const transport = this.getTransport();
+    if (!transport) {
+      rejectUpgrade(socket, 503, 'Service Unavailable');
+      return;
+    }
+
+    const hostHeader = getSingleHeader(req, 'host');
+    if (!hostHeader || hostHeader.toLowerCase() !== transport.host.toLowerCase()) {
+      rejectUpgrade(socket, 421, 'Misdirected Request');
+      return;
+    }
+
+    let pathname: string;
+    try {
+      pathname = new URL(req.url ?? '/', transport.origin).pathname;
+    } catch {
+      rejectUpgrade(socket, 400, 'Bad Request');
+      return;
+    }
+
+    if (pathname !== WS_PATH) {
+      rejectUpgrade(socket, 404, 'Not Found');
+      return;
+    }
+
+    const originHeader = getSingleHeader(req, 'origin');
+    if (!originHeader || originHeader !== transport.origin) {
+      rejectUpgrade(socket, 403, 'Forbidden');
+      return;
+    }
+
+    const clientIp = extractClientIp(req);
+    const tailscaleUser = extractTailscaleUser(req);
+    const session = this.auth.authenticateCookieHeader(getSingleHeader(req, 'cookie'), {
+      ip: clientIp,
+      transport: transport.mode,
+      tailscaleUser,
+      connectedCounts: this.getConnectedDeviceCounts(),
+    });
+
+    if (!session) {
+      rejectUpgrade(socket, 401, 'Unauthorized');
+      return;
+    }
+
+    this.wss.handleUpgrade(req, socket, head, (ws) => {
+      if (this.clients.size >= WS_MAX_CONNECTIONS) {
+        ws.close(WS_CLOSE_CODES.TOO_MANY_CONNECTIONS, 'Too many connections');
+        return;
+      }
+
+      const client: ActiveWsClient = {
+        ws,
+        deviceId: session.device.deviceId,
+        isAlive: true,
+        subscriptions: new Map(),
+      };
+      this.clients.set(ws, client);
+
+      this.auth.audit.log('ws_connected', {
+        deviceId: client.deviceId,
+        ip: clientIp,
+        tailscaleUser,
+        activeWsCount: this.clients.size,
+      });
+
+      this.sendWsEvent(ws, {
+        type: 'hello',
+        deviceId: client.deviceId,
+        readOnly: this.isReadOnly(),
+        capabilities: this.backend.capabilities,
+        serverTime: new Date().toISOString(),
+      });
+
+      ws.on('pong', () => {
+        client.isAlive = true;
+      });
+
+      ws.on('message', (data) => {
+        client.isAlive = true;
+        this.handleWsMessage(client, data);
+      });
+
+      ws.on('close', () => {
+        this.cleanupClientSubscriptions(client);
+        this.clients.delete(ws);
+        this.auth.audit.log('ws_disconnected', {
+          deviceId: client.deviceId,
+          activeWsCount: this.clients.size,
+        });
+      });
+
+      ws.on('error', () => {
+        this.cleanupClientSubscriptions(client);
+        this.clients.delete(ws);
+      });
+    });
+  }
+
+  private handleWsMessage(client: ActiveWsClient, raw: unknown): void {
+    let parsed: unknown;
+    try {
+      const text =
+        typeof raw === 'string'
+          ? raw
+          : Buffer.isBuffer(raw)
+            ? raw.toString('utf8')
+            : Array.isArray(raw)
+              ? Buffer.concat(raw as Buffer[]).toString('utf8')
+              : raw instanceof ArrayBuffer
+                ? Buffer.from(raw).toString('utf8')
+                : String(raw);
+      parsed = JSON.parse(text);
+    } catch {
+      this.sendWsEvent(client.ws, {
+        type: 'error',
+        code: 'BAD_MESSAGE',
+        message: 'Invalid JSON WebSocket message.',
+      });
+      return;
+    }
+
+    if (!parsed || typeof parsed !== 'object' || !('type' in parsed)) {
+      this.sendWsEvent(client.ws, {
+        type: 'error',
+        code: 'BAD_MESSAGE',
+        message: 'WebSocket message must include a type field.',
+      });
+      return;
+    }
+
+    const msg = parsed as Partial<WsClientEvent>;
+    switch (msg.type) {
+      case 'ping': {
+        this.sendWsEvent(client.ws, {
+          type: 'pong',
+          ts: typeof msg.ts === 'number' ? msg.ts : Date.now(),
+        });
+        return;
+      }
+
+      case 'subscribe': {
+        const conversationId =
+          typeof msg.conversationId === 'string' ? msg.conversationId.trim() : '';
+        if (!conversationId) {
+          this.sendWsEvent(client.ws, {
+            type: 'error',
+            code: 'INVALID_CONVERSATION_ID',
+            message: 'subscribe requires a non-empty conversationId.',
+          });
+          return;
+        }
+        const afterStepIndex =
+          typeof msg.afterStepIndex === 'number' && Number.isInteger(msg.afterStepIndex)
+            ? msg.afterStepIndex
+            : undefined;
+
+        const existing = client.subscriptions.get(conversationId);
+        if (existing) {
+          existing.unsubscribe();
+          client.subscriptions.delete(conversationId);
+        }
+
+        const subRecord: {
+          unsubscribe: () => void;
+          lastRunState: ConversationRunState | null;
+        } = {
+          unsubscribe: () => {},
+          lastRunState: null,
+        };
+
+        try {
+          const unsub = this.backend.subscribeTranscript(
+            conversationId,
+            (event) => {
+              const hasEntries = event.entries.length > 0 || event.reset === true;
+              if (hasEntries) {
+                this.sendWsEvent(client.ws, {
+                  type: 'transcript_entries',
+                  conversationId: event.conversationId,
+                  entries: event.entries,
+                  runState: event.runState,
+                  ...(event.reset ? { reset: true } : {}),
+                });
+              }
+
+              const runStateChanged =
+                subRecord.lastRunState !== null &&
+                subRecord.lastRunState !== event.runState;
+              const isPureStateEvent = !hasEntries;
+
+              if (runStateChanged || isPureStateEvent) {
+                this.sendWsEvent(client.ws, {
+                  type: 'conversation_state',
+                  conversationId: event.conversationId,
+                  runState: event.runState,
+                  updateTime: new Date().toISOString(),
+                });
+              }
+              subRecord.lastRunState = event.runState;
+            },
+            { afterStepIndex },
+          );
+          subRecord.unsubscribe = unsub;
+          client.subscriptions.set(conversationId, subRecord);
+        } catch (err) {
+          this.sendWsEvent(client.ws, {
+            type: 'error',
+            code: 'SUBSCRIBE_FAILED',
+            message: err instanceof Error ? err.message : String(err),
+            conversationId,
+          });
+        }
+        return;
+      }
+
+      case 'unsubscribe': {
+        const conversationId =
+          typeof msg.conversationId === 'string' ? msg.conversationId.trim() : '';
+        const existing = client.subscriptions.get(conversationId);
+        if (existing) {
+          existing.unsubscribe();
+          client.subscriptions.delete(conversationId);
+        }
+        return;
+      }
+
+      default: {
+        this.sendWsEvent(client.ws, {
+          type: 'error',
+          code: 'UNKNOWN_MESSAGE_TYPE',
+          message: 'Unsupported WebSocket client event type.',
+        });
+      }
+    }
+  }
+
+  private async handleHttpRequest(
+    req: IncomingMessage,
+    res: ServerResponse,
+  ): Promise<void> {
+    const transport = this.getTransport();
+    if (!transport) {
+      sendJson(
+        res,
+        503,
+        { ok: false, error: 'Bridge transport is not ready', code: 'NOT_READY' },
+        null,
+      );
+      return;
+    }
+
+    // 1. Strict Host allowlist (blocks DNS rebinding on every route).
+    const hostHeader = getSingleHeader(req, 'host');
+    if (!hostHeader || hostHeader.toLowerCase() !== transport.host.toLowerCase()) {
+      sendJson(
+        res,
+        421,
+        { ok: false, error: 'Invalid Host header', code: 'INVALID_HOST' },
+        transport,
+      );
+      return;
+    }
+
+    const method = (req.method ?? 'GET').toUpperCase();
+    if (method === 'OPTIONS') {
+      res.writeHead(405, {
+        ...buildSecurityHeaders(transport, true),
+        Allow: 'GET, HEAD, POST, PATCH, DELETE',
+      });
+      res.end();
+      return;
+    }
+
+    // 2. Strict Origin exact-match on all mutating HTTP methods (blocks CSRF).
+    if (MUTATING_METHODS.has(method)) {
+      const originHeader = getSingleHeader(req, 'origin');
+      if (!originHeader || originHeader !== transport.origin) {
+        sendJson(
+          res,
+          403,
+          { ok: false, error: 'Invalid Origin header', code: 'INVALID_ORIGIN' },
+          transport,
+        );
+        return;
+      }
+    }
+
+    let url: URL;
+    try {
+      url = new URL(req.url ?? '/', transport.origin);
+    } catch {
+      sendJson(
+        res,
+        400,
+        { ok: false, error: 'Malformed request URL', code: 'BAD_REQUEST' },
+        transport,
+      );
+      return;
+    }
+
+    const pathname = url.pathname;
+
+    // 3. Minimal health check (unauthenticated, zero metadata leak).
+    if (method === 'GET' && pathname === MOBILE_ROUTES.HEALTH) {
+      sendJson(res, 200, { ok: true }, transport);
+      return;
+    }
+
+    // 4. Direct QR pairing redemption (public, rate-limited, Host+Origin checked).
+    if (method === 'POST' && pathname === MOBILE_ROUTES.PAIR_EXCHANGE) {
+      const body = (await readJsonBody(
+        req,
+        SECURITY.MAX_HTTP_BODY_BYTES,
+      )) as Partial<PairExchangeRequest>;
+      const result = this.auth.redeemPairingCode({
+        code: typeof body.code === 'string' ? body.code : '',
+        deviceName: typeof body.deviceName === 'string' ? body.deviceName : undefined,
+        userAgent: getSingleHeader(req, 'user-agent') ?? '',
+        ip: extractClientIp(req),
+        transport: transport.mode,
+        tailscaleUser: extractTailscaleUser(req),
+      });
+
+      if (!result.ok) {
+        sendJson(
+          res,
+          result.status,
+          { ok: false, error: result.error, code: result.code },
+          transport,
+        );
+        return;
+      }
+
+      const payload: PairExchangeResponse = {
+        device: result.device,
+        csrfToken: result.csrfToken,
+        readOnly: this.isReadOnly(),
+        transport: transport.mode,
+        capabilities: this.backend.capabilities,
+      };
+      sendJson(
+        res,
+        200,
+        { ok: true, data: payload },
+        transport,
+        { 'Set-Cookie': buildSessionCookie(result.sessionToken, transport.isHttps) },
+      );
+      return;
+    }
+
+    // 4b. Built-in Android APK update endpoints (session cookie OR verified Tailscale peer / loopback test mode).
+    if (
+      pathname === MOBILE_ROUTES.APP_UPDATE_LATEST ||
+      pathname === MOBILE_ROUTES.APP_UPDATE_APK
+    ) {
+      await this.handleAppUpdateRequest(req, res, method, pathname, transport);
+      return;
+    }
+
+    // 5. All other /api/* routes require valid session cookie (+ CSRF on mutations).
+    if (pathname.startsWith('/api/')) {
+      await this.handleAuthenticatedApi(req, res, method, url, transport);
+      return;
+    }
+
+    // 6. Static Mobile PWA + SPA fallback for GET / HEAD.
+    if (method === 'GET' || method === 'HEAD') {
+      const rawPathPart = (req.url ?? '/').split('?')[0] ?? '/';
+      if (/(?:^|\/)(?:\.\.|%2e%2e)(?:\/|$)/i.test(rawPathPart) || rawPathPart.includes('\\')) {
+        res.writeHead(403, buildSecurityHeaders(transport, true));
+        res.end();
+        return;
+      }
+      this.serveStaticPwa(req, res, method, pathname, transport);
+      return;
+    }
+
+    sendJson(
+      res,
+      405,
+      { ok: false, error: 'Method not allowed', code: 'METHOD_NOT_ALLOWED' },
+      transport,
+    );
+  }
+
+  private async handleAppUpdateRequest(
+    req: IncomingMessage,
+    res: ServerResponse,
+    method: string,
+    pathname: string,
+    transport: TransportInfo,
+  ): Promise<void> {
+    const clientIp = extractClientIp(req);
+    const tailscaleUser = extractTailscaleUser(req);
+    const session = this.auth.authenticateCookieHeader(getSingleHeader(req, 'cookie'), {
+      ip: clientIp,
+      transport: transport.mode,
+      tailscaleUser,
+      connectedCounts: this.getConnectedDeviceCounts(),
+    });
+
+    const isVerifiedTailscalePeer =
+      transport.mode === 'tailscale' && Boolean(tailscaleUser);
+    const isLoopbackMode = transport.mode === 'loopback';
+
+    if (!session && !isVerifiedTailscalePeer && !isLoopbackMode) {
+      if (method === 'HEAD') {
+        res.writeHead(401, {
+          ...buildSecurityHeaders(transport, true),
+          'Content-Type': 'application/json; charset=utf-8',
+        });
+        res.end();
+        return;
+      }
+      sendJson(
+        res,
+        401,
+        { ok: false, error: 'Unauthorized', code: 'UNAUTHORIZED' },
+        transport,
+      );
+      return;
+    }
+
+    if (pathname === MOBILE_ROUTES.APP_UPDATE_LATEST) {
+      if (method !== 'GET') {
+        if (method === 'HEAD') {
+          res.writeHead(405, {
+            ...buildSecurityHeaders(transport, true),
+            Allow: 'GET',
+          });
+          res.end();
+          return;
+        }
+        sendJson(
+          res,
+          405,
+          { ok: false, error: 'Method not allowed', code: 'METHOD_NOT_ALLOWED' },
+          transport,
+          { Allow: 'GET' },
+        );
+        return;
+      }
+
+      const resolved = resolvePublishedAppUpdate(this.dataDir);
+      const data = toAppUpdateLatestResponse(resolved);
+      sendJson(res, 200, { ok: true, data }, transport);
+      return;
+    }
+
+    // MOBILE_ROUTES.APP_UPDATE_APK (GET and HEAD)
+    if (method !== 'GET' && method !== 'HEAD') {
+      sendJson(
+        res,
+        405,
+        { ok: false, error: 'Method not allowed', code: 'METHOD_NOT_ALLOWED' },
+        transport,
+        { Allow: 'GET, HEAD' },
+      );
+      return;
+    }
+
+    const resolved = resolvePublishedAppUpdate(this.dataDir);
+    if (resolved.status !== 'available') {
+      if (method === 'HEAD') {
+        res.writeHead(404, {
+          ...buildSecurityHeaders(transport, true),
+          'Content-Type': 'application/json; charset=utf-8',
+        });
+        res.end();
+        return;
+      }
+      sendJson(
+        res,
+        404,
+        { ok: false, error: 'App update not available', code: 'NOT_FOUND' },
+        transport,
+      );
+      return;
+    }
+
+    const apkHeaders: Record<string, string> = {
+      ...buildSecurityHeaders(transport, true),
+      'Content-Type': APP_UPDATE_APK_MIME_TYPE,
+      'Content-Length': String(resolved.sizeBytes),
+      'Content-Disposition': `attachment; filename="${APP_UPDATE_DOWNLOAD_FILENAME}"`,
+      'X-Apk-Sha256': resolved.manifest.sha256,
+      'X-Apk-Version-Code': String(resolved.manifest.versionCode),
+      'Cache-Control': 'no-store',
+    };
+
+    if (method === 'HEAD') {
+      res.writeHead(200, apkHeaders);
+      res.end();
+      return;
+    }
+
+    const stream = createReadStream(resolved.apkPath);
+    await new Promise<void>((resolveStream) => {
+      let settled = false;
+      const done = (): void => {
+        if (settled) return;
+        settled = true;
+        resolveStream();
+      };
+
+      stream.once('open', (fd) => {
+        try {
+          const fdStat = fstatSync(fd);
+          if (!fdStat.isFile() || fdStat.size !== resolved.sizeBytes) {
+            stream.destroy();
+            if (!res.headersSent) {
+              sendJson(
+                res,
+                404,
+                { ok: false, error: 'App update not available', code: 'NOT_FOUND' },
+                transport,
+              );
+            }
+            done();
+            return;
+          }
+        } catch {
+          stream.destroy();
+          if (!res.headersSent) {
+            sendJson(
+              res,
+              404,
+              { ok: false, error: 'App update not available', code: 'NOT_FOUND' },
+              transport,
+            );
+          }
+          done();
+          return;
+        }
+
+        if (res.writableEnded || res.destroyed) {
+          stream.destroy();
+          done();
+          return;
+        }
+        res.writeHead(200, apkHeaders);
+        stream.pipe(res);
+      });
+
+      stream.on('error', () => {
+        stream.destroy();
+        if (!res.headersSent) {
+          sendJson(
+            res,
+            404,
+            { ok: false, error: 'App update not available', code: 'NOT_FOUND' },
+            transport,
+          );
+        } else if (!res.destroyed) {
+          res.destroy();
+        }
+        done();
+      });
+
+      res.on('close', () => {
+        if (!stream.destroyed) {
+          stream.destroy();
+        }
+        done();
+      });
+
+      res.on('finish', () => {
+        done();
+      });
+    });
+  }
+
+  private async handleAuthenticatedApi(
+    req: IncomingMessage,
+    res: ServerResponse,
+    method: string,
+    url: URL,
+    transport: TransportInfo,
+  ): Promise<void> {
+    const clientIp = extractClientIp(req);
+    const tailscaleUser = extractTailscaleUser(req);
+    const session = this.auth.authenticateCookieHeader(getSingleHeader(req, 'cookie'), {
+      ip: clientIp,
+      transport: transport.mode,
+      tailscaleUser,
+      connectedCounts: this.getConnectedDeviceCounts(),
+    });
+
+    if (!session) {
+      sendJson(
+        res,
+        401,
+        { ok: false, error: 'Unauthorized', code: 'UNAUTHORIZED' },
+        transport,
+      );
+      return;
+    }
+
+    if (MUTATING_METHODS.has(method)) {
+      const providedCsrf = getSingleHeader(req, CSRF_HEADER_NAME);
+      if (!this.auth.verifyCsrfToken(session.device.deviceId, providedCsrf)) {
+        sendJson(
+          res,
+          403,
+          { ok: false, error: 'Invalid CSRF token', code: 'INVALID_CSRF' },
+          transport,
+        );
+        return;
+      }
+    }
+
+    const pathname = url.pathname;
+
+    if (method === 'GET' && pathname === MOBILE_ROUTES.SESSION_ME) {
+      const data: SessionMeResponse = {
+        device: session.device,
+        csrfToken: session.csrfToken,
+        readOnly: this.isReadOnly(),
+        transport: transport.mode,
+        capabilities: this.backend.capabilities,
+      };
+      sendJson(res, 200, { ok: true, data }, transport);
+      return;
+    }
+
+    if (method === 'POST' && pathname === MOBILE_ROUTES.SESSION_LOGOUT) {
+      const revoked = this.auth.revokeDevice(session.device.deviceId, 'mobile_logout');
+      this.disconnectDevices(revoked, 'Logged out');
+      sendJson(
+        res,
+        200,
+        { ok: true, data: { loggedOut: true } },
+        transport,
+        { 'Set-Cookie': buildClearSessionCookie(transport.isHttps) },
+      );
+      return;
+    }
+
+    if (method === 'GET' && pathname === MOBILE_ROUTES.PROJECTS) {
+      const projects = await this.backend.listProjects();
+      sendJson(res, 200, { ok: true, data: projects }, transport);
+      return;
+    }
+
+    if (method === 'GET' && pathname === MOBILE_ROUTES.CONVERSATIONS) {
+      const opts: ListConversationsOptions = {
+        projectId: url.searchParams.get('projectId') ?? undefined,
+        pageSize: parseOptionalInt(url.searchParams.get('pageSize'), 1, 200),
+        pageToken: url.searchParams.get('pageToken') ?? undefined,
+        includeArchived:
+          url.searchParams.get('includeArchived') === 'true' ||
+          url.searchParams.get('includeArchived') === '1',
+      };
+      const result = await this.backend.listConversations(opts);
+      sendJson(res, 200, { ok: true, data: result }, transport);
+      return;
+    }
+
+    if (method === 'POST' && pathname === MOBILE_ROUTES.CONVERSATIONS) {
+      if (this.isReadOnly()) {
+        sendJson(
+          res,
+          403,
+          { ok: false, error: 'Bridge is in read-only mode', code: 'READ_ONLY' },
+          transport,
+        );
+        return;
+      }
+      const body = (await readJsonBody(
+        req,
+        SECURITY.MAX_HTTP_BODY_BYTES,
+      )) as Partial<CreateConversationRequest>;
+      const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+      if (!prompt) {
+        sendJson(
+          res,
+          400,
+          { ok: false, error: 'prompt is required', code: 'INVALID_ARGUMENT' },
+          transport,
+        );
+        return;
+      }
+      const created = await this.backend.createConversation({
+        prompt,
+        projectId: typeof body.projectId === 'string' ? body.projectId : undefined,
+        title: typeof body.title === 'string' ? body.title : undefined,
+        model: typeof body.model === 'string' ? body.model : undefined,
+      });
+      this.auth.audit.log('conversation_created', {
+        deviceId: session.device.deviceId,
+        conversationId: created.id,
+        projectId: created.projectId,
+      });
+      sendJson(res, 201, { ok: true, data: created }, transport);
+      return;
+    }
+
+    // Dynamic routes under /api/conversations/:id/...
+    const convMatch = pathname.match(
+      /^\/api\/conversations\/([^/]+)(?:\/(transcript|messages|artifacts(?:\/content)?))?$/,
+    );
+    if (convMatch) {
+      const conversationId = safeDecodeSegment(convMatch[1] ?? '');
+      const subResource = convMatch[2] ?? '';
+
+      if (!subResource && method === 'GET') {
+        const conv = await this.backend.getConversation(conversationId);
+        if (!conv) {
+          sendJson(
+            res,
+            404,
+            { ok: false, error: 'Conversation not found', code: 'NOT_FOUND' },
+            transport,
+          );
+          return;
+        }
+        sendJson(res, 200, { ok: true, data: conv }, transport);
+        return;
+      }
+
+      if (!subResource && method === 'PATCH') {
+        if (this.isReadOnly()) {
+          sendJson(
+            res,
+            403,
+            { ok: false, error: 'Bridge is in read-only mode', code: 'READ_ONLY' },
+            transport,
+          );
+          return;
+        }
+        const patch = await readJsonBody(req, SECURITY.MAX_HTTP_BODY_BYTES);
+        if (!this.backend.updateConversation) {
+          sendJson(
+            res,
+            501,
+            {
+              ok: false,
+              error: 'Updating conversation metadata is not supported by this backend',
+              code: 'NOT_IMPLEMENTED',
+            },
+            transport,
+          );
+          return;
+        }
+        const updated = await this.backend.updateConversation(conversationId, patch);
+        if (!updated) {
+          sendJson(
+            res,
+            404,
+            { ok: false, error: 'Conversation not found', code: 'NOT_FOUND' },
+            transport,
+          );
+          return;
+        }
+        this.auth.audit.log('conversation_updated', {
+          deviceId: session.device.deviceId,
+          conversationId,
+        });
+        sendJson(res, 200, { ok: true, data: updated }, transport);
+        return;
+      }
+
+      if (subResource === 'transcript' && method === 'GET') {
+        const opts: GetTranscriptOptions = {
+          afterStepIndex: parseOptionalInt(
+            url.searchParams.get('afterStepIndex'),
+            -1,
+            1_000_000,
+          ),
+          beforeStepIndex: parseOptionalInt(
+            url.searchParams.get('beforeStepIndex'),
+            0,
+            1_000_000,
+          ),
+          limit: parseOptionalInt(url.searchParams.get('limit'), 1, 500),
+        };
+        const page = await this.backend.getTranscript(conversationId, opts);
+        sendJson(res, 200, { ok: true, data: page }, transport);
+        return;
+      }
+
+      if (subResource === 'messages' && method === 'POST') {
+        if (this.isReadOnly()) {
+          sendJson(
+            res,
+            403,
+            { ok: false, error: 'Bridge is in read-only mode', code: 'READ_ONLY' },
+            transport,
+          );
+          return;
+        }
+        const body = (await readJsonBody(
+          req,
+          SECURITY.MAX_HTTP_BODY_BYTES,
+        )) as Partial<SendMessageRequest>;
+        const content = typeof body.content === 'string' ? body.content.trim() : '';
+        if (!content) {
+          sendJson(
+            res,
+            400,
+            { ok: false, error: 'content is required', code: 'INVALID_ARGUMENT' },
+            transport,
+          );
+          return;
+        }
+        const result = await this.backend.sendMessage(conversationId, content, {
+          title: MOBILE_MESSAGE_TITLE,
+        });
+        this.auth.audit.log('message_sent', {
+          deviceId: session.device.deviceId,
+          conversationId,
+          contentLength: content.length,
+        });
+        sendJson(res, 200, { ok: true, data: result }, transport);
+        return;
+      }
+
+      if (subResource === 'artifacts' && method === 'GET') {
+        const artifacts = await this.backend.listArtifacts(conversationId);
+        sendJson(res, 200, { ok: true, data: artifacts }, transport);
+        return;
+      }
+
+      if (subResource === 'artifacts/content' && method === 'GET') {
+        const relPath = url.searchParams.get('path')?.trim() ?? '';
+        if (!relPath) {
+          sendJson(
+            res,
+            400,
+            { ok: false, error: 'path query parameter is required', code: 'INVALID_QUERY' },
+            transport,
+          );
+          return;
+        }
+        const artifact = await this.backend.readArtifact(conversationId, relPath);
+        sendJson(res, 200, { ok: true, data: artifact }, transport);
+        return;
+      }
+    }
+
+    // Dynamic route /api/projects/:id/git-diff
+    const gitDiffMatch = pathname.match(/^\/api\/projects\/([^/]+)\/git-diff$/);
+    if (gitDiffMatch && method === 'GET') {
+      const projectId = safeDecodeSegment(gitDiffMatch[1] ?? '');
+      const diff = await this.backend.getGitDiff(projectId);
+      sendJson(res, 200, { ok: true, data: diff }, transport);
+      return;
+    }
+
+    sendJson(
+      res,
+      404,
+      { ok: false, error: 'API route not found', code: 'NOT_FOUND' },
+      transport,
+    );
+  }
+
+  private serveStaticPwa(
+    req: IncomingMessage,
+    res: ServerResponse,
+    method: string,
+    pathname: string,
+    transport: TransportInfo,
+  ): void {
+    if (!existsSync(this.mobileUiDir)) {
+      res.writeHead(503, {
+        ...buildSecurityHeaders(transport, true),
+        'Content-Type': 'text/plain; charset=utf-8',
+      });
+      res.end('Mobile UI bundle not found.');
+      return;
+    }
+
+    let rootReal: string;
+    try {
+      rootReal = realpathSync(this.mobileUiDir);
+    } catch {
+      res.writeHead(503, {
+        ...buildSecurityHeaders(transport, true),
+        'Content-Type': 'text/plain; charset=utf-8',
+      });
+      res.end('Mobile UI directory unavailable.');
+      return;
+    }
+
+    let decodedPath: string;
+    try {
+      decodedPath = decodeURIComponent(pathname);
+    } catch {
+      res.writeHead(400, buildSecurityHeaders(transport, true));
+      res.end();
+      return;
+    }
+
+    if (decodedPath.includes('\0')) {
+      res.writeHead(400, buildSecurityHeaders(transport, true));
+      res.end();
+      return;
+    }
+
+    const isPairRoute = decodedPath === MOBILE_ROUTES.PAIR_PAGE || decodedPath.startsWith(`${MOBILE_ROUTES.PAIR_PAGE}/`);
+    const relativeReq = decodedPath === '/' || isPairRoute
+      ? 'index.html'
+      : decodedPath.replace(/^\/+/, '');
+
+    let candidatePath = resolve(rootReal, relativeReq);
+    let useSpaFallback = false;
+
+    if (candidatePath !== rootReal && !candidatePath.startsWith(rootReal + sep)) {
+      res.writeHead(403, buildSecurityHeaders(transport, true));
+      res.end();
+      return;
+    }
+
+    if (!existsSync(candidatePath) || statSync(candidatePath).isDirectory()) {
+      // Missing explicit asset under /assets/ should 404, not serve index.html.
+      if (relativeReq.startsWith('assets/') || extname(relativeReq) !== '') {
+        res.writeHead(404, buildSecurityHeaders(transport, true));
+        res.end('Not found');
+        return;
+      }
+      candidatePath = join(rootReal, 'index.html');
+      useSpaFallback = true;
+    }
+
+    if (!existsSync(candidatePath)) {
+      res.writeHead(503, {
+        ...buildSecurityHeaders(transport, true),
+        'Content-Type': 'text/plain; charset=utf-8',
+      });
+      res.end('Mobile UI index.html missing.');
+      return;
+    }
+
+    let fileReal: string;
+    try {
+      fileReal = realpathSync(candidatePath);
+    } catch {
+      res.writeHead(404, buildSecurityHeaders(transport, true));
+      res.end('Not found');
+      return;
+    }
+
+    if (!fileReal.startsWith(rootReal + sep)) {
+      res.writeHead(403, buildSecurityHeaders(transport, true));
+      res.end();
+      return;
+    }
+
+    const stat = statSync(fileReal);
+    const ext = extname(fileReal).toLowerCase();
+    const contentType = MIME_TYPES[ext] ?? 'application/octet-stream';
+    const isHtml = ext === '.html' || useSpaFallback || isPairRoute;
+    const etag = `W/"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
+
+    const securityHeaders = buildSecurityHeaders(transport, isHtml);
+    if (!isHtml) {
+      securityHeaders['Cache-Control'] = relativeReq.startsWith('assets/')
+        ? 'public, max-age=31536000, immutable'
+        : 'public, max-age=300';
+    }
+
+    if (!isHtml && getSingleHeader(req, 'if-none-match') === etag) {
+      res.writeHead(304, {
+        ...securityHeaders,
+        ETag: etag,
+      });
+      res.end();
+      return;
+    }
+
+    const content = readFileSync(fileReal);
+    res.writeHead(200, {
+      ...securityHeaders,
+      'Content-Type': contentType,
+      'Content-Length': String(content.length),
+      ETag: etag,
+    });
+    if (method === 'HEAD') {
+      res.end();
+      return;
+    }
+    res.end(content);
+  }
+}

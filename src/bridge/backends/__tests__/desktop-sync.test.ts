@@ -1,0 +1,517 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import {
+  appendFileSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import http from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, before, describe, it } from 'node:test';
+import { pathToFileURL } from 'node:url';
+import {
+  createDesktopSyncBackend,
+  DESKTOP_SYNC_CAPABILITIES,
+  parseTranscriptJsonl,
+  parseTranscriptLine,
+  safeResolveArtifactPath,
+  unwrapUserRequest,
+} from '../desktop-sync.js';
+import type { TranscriptUpdateEvent } from '../types.js';
+
+describe('desktop-sync transcript parsing (empirical Stage 1 formats)', () => {
+  it('unwraps USER_INPUT <USER_REQUEST> and strips <ADDITIONAL_METADATA>', () => {
+    const line = JSON.stringify({
+      step_index: 0,
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      status: 'DONE',
+      created_at: '2026-12-03T02:52:21Z',
+      content:
+        '<USER_REQUEST>\nReply with only OK\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-03T10:52:21+08:00.\n</ADDITIONAL_METADATA>',
+    });
+    const entry = parseTranscriptLine(line);
+    assert.ok(entry);
+    assert.equal(entry.stepIndex, 0);
+    assert.equal(entry.type, 'USER_INPUT');
+    assert.equal(entry.role, 'user');
+    assert.equal(entry.content, 'Reply with only OK');
+    assert.ok(entry.rawContent?.includes('<ADDITIONAL_METADATA>'));
+  });
+
+  it('normalizes Mobile Connect SYSTEM_MESSAGE into user role with viaMobile=true', () => {
+    const line = JSON.stringify({
+      step_index: 2,
+      source: 'SYSTEM',
+      type: 'SYSTEM_MESSAGE',
+      status: 'DONE',
+      created_at: '2026-12-03T02:52:24Z',
+      content:
+        'The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-03T02:52:24Z sender=agy-mobile-bridge/bridge title=Mobile Connect priority=MESSAGE_PRIORITY_HIGH content=Reply with only PONG\nSecond line\n</SYSTEM_MESSAGE>',
+    });
+    const entry = parseTranscriptLine(line);
+    assert.ok(entry);
+    assert.equal(entry.role, 'user');
+    assert.equal(entry.viaMobile, true);
+    assert.equal(entry.content, 'Reply with only PONG\nSecond line');
+  });
+
+  it('keeps non-mobile SYSTEM_MESSAGE as role=system', () => {
+    const line = JSON.stringify({
+      step_index: 1,
+      source: 'SYSTEM',
+      type: 'SYSTEM_MESSAGE',
+      status: 'DONE',
+      created_at: '2026-12-03T02:52:22Z',
+      content:
+        'The following is a <SYSTEM_MESSAGE>.\n\n<SYSTEM_MESSAGE>\n[board] new message #4\n</SYSTEM_MESSAGE>',
+    });
+    const entry = parseTranscriptLine(line);
+    assert.ok(entry);
+    assert.equal(entry.role, 'system');
+    assert.equal(entry.viaMobile, undefined);
+    assert.equal(entry.content, '[board] new message #4');
+  });
+
+  it('parses PLANNER_RESPONSE with thinking, usage, and JSON-stringified tool_calls args', () => {
+    const line = JSON.stringify({
+      step_index: 10,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-03T02:55:00Z',
+      model: 'gemini-4-neon-xhigh',
+      thinking: 'Let me read the file first.',
+      content: 'Reading file now.',
+      input_tokens: 13954,
+      cache_read_tokens: 10156,
+      output_tokens: 42,
+      tool_calls: [
+        {
+          name: 'read_file',
+          args: {
+            Path: '"/workspace/file.ts"',
+            StartLine: '1',
+            RawNonJson: 'unquoted_value',
+          },
+        },
+      ],
+    });
+    const entry = parseTranscriptLine(line);
+    assert.ok(entry);
+    assert.equal(entry.role, 'assistant');
+    assert.equal(entry.model, 'gemini-4-neon-xhigh');
+    assert.equal(entry.thinking, 'Let me read the file first.');
+    assert.deepEqual(entry.usage, {
+      inputTokens: 13954,
+      cacheReadTokens: 10156,
+      outputTokens: 42,
+    });
+    assert.equal(entry.toolCalls?.length, 1);
+    assert.equal(entry.toolCalls?.[0].name, 'read_file');
+    assert.deepEqual(entry.toolCalls?.[0].args, {
+      Path: '/workspace/file.ts',
+      StartLine: 1,
+      RawNonJson: 'unquoted_value',
+    });
+    assert.equal(entry.toolCalls?.[0].rawArgs?.Path, '"/workspace/file.ts"');
+  });
+
+  it('parses GENERIC as tool and ERROR_MESSAGE as error, skipping malformed lines', () => {
+    const jsonl = [
+      JSON.stringify({
+        step_index: 3,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-03T02:55:01Z',
+        content: 'tool stdout here',
+      }),
+      '{this is torn json',
+      JSON.stringify({
+        step_index: 4,
+        source: 'SYSTEM',
+        type: 'ERROR_MESSAGE',
+        status: 'DONE',
+        created_at: '2026-12-03T02:55:02Z',
+        error: { message: 'Rate limit reached' },
+      }),
+    ].join('\n');
+
+    const entries = parseTranscriptJsonl(jsonl);
+    assert.equal(entries.length, 2);
+    assert.equal(entries[0].role, 'tool');
+    assert.equal(entries[0].content, 'tool stdout here');
+    assert.equal(entries[1].role, 'error');
+    assert.equal(entries[1].content, 'Rate limit reached');
+    assert.equal(unwrapUserRequest('plain message'), 'plain message');
+  });
+});
+
+describe('desktop-sync backend end-to-end with temp fixtures & mock LS', () => {
+  let rootTmp: string;
+  let appDataDir: string;
+  let configDir: string;
+  let gitRepoDir: string;
+  let outsideSecretFile: string;
+  let mockServer: http.Server;
+  let lsAddress: string;
+  const csrfToken = 'test-csrf-token-123';
+  const convId = '11111111-2222-3333-4444-555555555555';
+  const projectId = 'proj-test-001';
+  let mockRunState = 'RUN_STATE_IDLE';
+
+  before(async () => {
+    rootTmp = mkdtempSync(join(tmpdir(), 'agy-desktop-sync-test-'));
+    appDataDir = join(rootTmp, 'antigravity');
+    configDir = join(rootTmp, 'config');
+    gitRepoDir = join(rootTmp, 'sample-repo');
+    outsideSecretFile = join(rootTmp, 'outside-secret.txt');
+
+    mkdirSync(join(configDir, 'projects'), { recursive: true });
+    mkdirSync(join(appDataDir, 'brain', convId, '.system_generated', 'logs'), {
+      recursive: true,
+    });
+    mkdirSync(join(appDataDir, 'brain', convId, 'scratch'), { recursive: true });
+    mkdirSync(gitRepoDir, { recursive: true });
+    writeFileSync(outsideSecretFile, 'TOP_SECRET_OUTSIDE');
+
+    // Create sample git repo with committed file + unstaged edit + untracked file
+    execFileSync('git', ['init', '-b', 'main'], { cwd: gitRepoDir });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: gitRepoDir });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: gitRepoDir });
+    writeFileSync(join(gitRepoDir, 'hello.txt'), 'line 1\nline 2\n');
+    execFileSync('git', ['add', 'hello.txt'], { cwd: gitRepoDir });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: gitRepoDir });
+    writeFileSync(join(gitRepoDir, 'hello.txt'), 'line 1\nline 2 modified\n');
+    writeFileSync(join(gitRepoDir, 'untracked.txt'), 'new file\n');
+
+    // Project JSON
+    writeFileSync(
+      join(configDir, 'projects', `${projectId}.json`),
+      JSON.stringify({
+        id: projectId,
+        name: 'Sample Repo',
+        projectResources: {
+          resources: [
+            {
+              gitFolder: {
+                folderUri: pathToFileURL(gitRepoDir).toString(),
+                defaultBranch: 'main',
+              },
+            },
+          ],
+        },
+      }),
+    );
+    // Corrupt project JSON should be skipped gracefully
+    writeFileSync(join(configDir, 'projects', 'corrupt.json'), '{broken');
+
+    // Artifacts + symlink escape fixture
+    writeFileSync(join(appDataDir, 'brain', convId, 'plan.md'), '# Plan\nHello world');
+    writeFileSync(join(appDataDir, 'brain', convId, 'scratch', 'tmp.md'), 'hidden scratch');
+    symlinkSync(outsideSecretFile, join(appDataDir, 'brain', convId, 'escape-link.md'));
+
+    // Initial transcript.jsonl + transcript_full.jsonl
+    writeFileSync(
+      join(appDataDir, 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl'),
+      [
+        JSON.stringify({
+          step_index: 0,
+          source: 'USER_EXPLICIT',
+          type: 'USER_INPUT',
+          status: 'DONE',
+          created_at: '2026-12-03T03:00:00Z',
+          content: '<USER_REQUEST>\nHello desktop\n</USER_REQUEST>',
+        }),
+        JSON.stringify({
+          step_index: 1,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'DONE',
+          created_at: '2026-12-03T03:00:01Z',
+          content: 'truncated...',
+          truncated_fields: ['content'],
+        }),
+      ].join('\n') + '\n',
+    );
+    writeFileSync(
+      join(appDataDir, 'brain', convId, '.system_generated', 'logs', 'transcript_full.jsonl'),
+      JSON.stringify({
+        step_index: 1,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        content: 'FULL_EXPANDED_TOOL_OUTPUT',
+      }) + '\n',
+    );
+
+    // Mock Connect LanguageServer ConversationService
+    mockServer = http.createServer((req, res) => {
+      if (req.headers['x-antigravity-csrf-token'] !== csrfToken) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 'permission_denied', message: 'bad csrf' }));
+        return;
+      }
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as Record<
+          string,
+          unknown
+        >;
+        if (req.url === '/product.v1.ConversationService/ListConversations') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              conversations: [
+                {
+                  id: convId,
+                  metadata: { projectId, createTime: '2026-12-03T03:00:00Z' },
+                  annotations: { title: 'Test Conv', pinned: true },
+                  state: {
+                    summary: 'Summary fallback',
+                    runState: mockRunState,
+                    updateTime: '2026-12-03T03:00:02Z',
+                  },
+                },
+              ],
+            }),
+          );
+          return;
+        }
+        if (req.url === '/product.v1.ConversationService/GetConversation') {
+          if (body.conversationId !== convId) {
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ code: 'not_found', message: 'not found' }));
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              id: convId,
+              metadata: { projectId, createTime: '2026-12-03T03:00:00Z' },
+              annotations: { title: 'Test Conv' },
+              state: { runState: mockRunState, updateTime: '2026-12-03T03:00:02Z' },
+            }),
+          );
+          return;
+        }
+        if (req.url === '/product.v1.ConversationService/CreateConversation') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              conversation: {
+                id: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+                metadata: {
+                  projectId: (body.projectId as string) || 'outside-of-project',
+                  createTime: '2026-12-03T03:05:00Z',
+                },
+                annotations: { title: (body.title as string) || '' },
+                state: { runState: 'RUN_STATE_RUNNING' },
+              },
+            }),
+          );
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+
+    await new Promise<void>((resolvePromise) => {
+      mockServer.listen(0, '127.0.0.1', () => resolvePromise());
+    });
+    const addr = mockServer.address();
+    assert.ok(addr && typeof addr === 'object');
+    lsAddress = `127.0.0.1:${addr.port}`;
+  });
+
+  after(async () => {
+    await new Promise<void>((resolvePromise) => mockServer.close(() => resolvePromise()));
+    rmSync(rootTmp, { recursive: true, force: true });
+  });
+
+  it('lists projects, conversations, creates conversation, and expands truncated transcript fields', async () => {
+    const backend = createDesktopSyncBackend({ lsAddress, csrfToken, appDataDir, configDir });
+    assert.deepEqual(backend.capabilities, DESKTOP_SYNC_CAPABILITIES);
+
+    const projects = await backend.listProjects();
+    assert.equal(projects.length, 1);
+    assert.equal(projects[0].id, projectId);
+    assert.equal(projects[0].folders[0].isGit, true);
+
+    const list = await backend.listConversations();
+    assert.equal(list.conversations.length, 1);
+    assert.equal(list.conversations[0].projectName, 'Sample Repo');
+    assert.equal(list.conversations[0].pinned, true);
+
+    const created = await backend.createConversation({
+      projectId,
+      model: 'flash_lite',
+      title: 'New Mobile Chat',
+      prompt: 'Hi from phone',
+    });
+    assert.equal(created.id, 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee');
+    assert.equal(created.runState, 'RUN_STATE_RUNNING');
+
+    const transcript = await backend.getTranscript(convId);
+    assert.equal(transcript.entries.length, 2);
+    assert.equal(transcript.entries[0].content, 'Hello desktop');
+    assert.equal(transcript.entries[1].content, 'FULL_EXPANDED_TOOL_OUTPUT');
+
+    await backend.dispose?.();
+  });
+
+  it('enforces artifact containment and blocks traversal & symlink escapes', async () => {
+    const backend = createDesktopSyncBackend({ lsAddress, csrfToken, appDataDir, configDir });
+    const brainDir = join(appDataDir, 'brain', convId);
+
+    const list = await backend.listArtifacts(convId);
+    assert.deepEqual(
+      list.map((a) => a.relativePath),
+      ['plan.md'],
+    );
+
+    const plan = await backend.readArtifact(convId, 'plan.md');
+    assert.equal(plan.encoding, 'utf8');
+    assert.equal(plan.content, '# Plan\nHello world');
+
+    assert.throws(() => safeResolveArtifactPath(brainDir, '../outside-secret.txt'));
+    assert.throws(() => safeResolveArtifactPath(brainDir, '.system_generated/logs/transcript.jsonl'));
+    assert.throws(() => safeResolveArtifactPath(brainDir, 'scratch/tmp.md'));
+    assert.throws(() => safeResolveArtifactPath(brainDir, 'escape-link.md'));
+    await assert.rejects(() => backend.readArtifact(convId, 'escape-link.md'));
+
+    await backend.dispose?.();
+  });
+
+  it('reads git status and unified diff cleanly', async () => {
+    const backend = createDesktopSyncBackend({ lsAddress, csrfToken, appDataDir, configDir });
+    const gitDiff = await backend.getGitDiff(projectId);
+    assert.equal(gitDiff.projectId, projectId);
+    assert.equal(gitDiff.folders.length, 1);
+    const folder = gitDiff.folders[0];
+    assert.equal(folder.branch, 'main');
+    assert.equal(folder.clean, false);
+    assert.ok(folder.files.some((f) => f.path === 'hello.txt' && f.unstaged));
+    assert.ok(folder.files.some((f) => f.path === 'untracked.txt' && f.untracked));
+    assert.ok(folder.diff.includes('+line 2 modified'));
+
+    const unassociated = await backend.getGitDiff('outside-of-project');
+    assert.equal(unassociated.projectId, 'outside-of-project');
+    assert.equal(unassociated.projectName, '未归属项目');
+    assert.deepEqual(unassociated.folders, []);
+
+    await backend.dispose?.();
+  });
+
+  it('streams incremental transcript appends and runState changes via subscribeTranscript', async () => {
+    const backend = createDesktopSyncBackend({
+      lsAddress,
+      csrfToken,
+      appDataDir,
+      configDir,
+      runStatePollMs: 120,
+      watchFallbackPollMs: 120,
+    });
+
+    const events: TranscriptUpdateEvent[] = [];
+    const unsubscribe = backend.subscribeTranscript(
+      convId,
+      (evt) => {
+        events.push(evt);
+      },
+      { afterStepIndex: 1 },
+    );
+
+    // Append a new step and flip runState
+    mockRunState = 'RUN_STATE_RUNNING';
+    appendFileSync(
+      join(appDataDir, 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl'),
+      JSON.stringify({
+        step_index: 2,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-03T03:00:05Z',
+        content: 'Live appended response',
+      }) + '\n',
+    );
+
+    await new Promise<void>((resolvePromise) => {
+      const check = setInterval(() => {
+        if (
+          events.some((e) => e.entries.some((x) => x.stepIndex === 2)) &&
+          events.some((e) => e.runState === 'RUN_STATE_RUNNING')
+        ) {
+          clearInterval(check);
+          resolvePromise();
+        }
+      }, 40);
+      setTimeout(() => {
+        clearInterval(check);
+        resolvePromise();
+      }, 2000);
+    });
+
+    unsubscribe();
+    mockRunState = 'RUN_STATE_IDLE';
+
+    assert.ok(
+      events.some((e) => e.entries.some((x) => x.stepIndex === 2 && x.content === 'Live appended response')),
+      'Expected incremental step_index 2 event',
+    );
+    assert.ok(
+      events.some((e) => e.runState === 'RUN_STATE_RUNNING'),
+      'Expected RUN_STATE_RUNNING notification',
+    );
+
+    await backend.dispose?.();
+  });
+
+  it('invokes agentapi send-message with exact safe args without shell interpolation', async () => {
+    const fakeBin = join(rootTmp, 'fake-agentapi.mjs');
+    const capturedPath = join(rootTmp, 'captured-args.json');
+    writeFileSync(
+      fakeBin,
+      `#!/usr/bin/env node\nimport { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(capturedPath)}, JSON.stringify({ argv: process.argv.slice(2), ls: process.env.ANTIGRAVITY_LS_ADDRESS, csrf: process.env.ANTIGRAVITY_CSRF_TOKEN, proxy: process.env.https_proxy ?? null }));\nprocess.stdout.write(JSON.stringify({ response: { sendMessage: { recipientId: process.argv[6], content: process.argv[7] } } }));\n`,
+      { mode: 0o755 },
+    );
+
+    const backend = createDesktopSyncBackend({
+      lsAddress,
+      csrfToken,
+      agentApiExe: fakeBin,
+      appDataDir,
+      configDir,
+    });
+    const res = await backend.sendMessage(convId, 'Hello $(whoami) & `test`');
+    assert.equal(res.conversationId, convId);
+    assert.equal(res.delivered, true);
+
+    const { readFileSync } = await import('node:fs');
+    const captured = JSON.parse(readFileSync(capturedPath, 'utf8')) as {
+      argv: string[];
+      ls: string;
+      csrf: string;
+      proxy: string | null;
+    };
+    assert.deepEqual(captured.argv, [
+      'agentapi',
+      'send-message',
+      '--title',
+      'Mobile Connect',
+      convId,
+      'Hello $(whoami) & `test`',
+    ]);
+    assert.equal(captured.ls, lsAddress);
+    assert.equal(captured.csrf, csrfToken);
+    assert.equal(captured.proxy, null);
+    await backend.dispose?.();
+  });
+});
