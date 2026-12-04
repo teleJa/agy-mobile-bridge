@@ -66,43 +66,76 @@ Antigravity Mobile Connect uses the official **Antigravity Plugin Sidecar + MCP 
 
 ---
 
-## Prerequisites
+## Installation & Quick Start
 
-1. **Antigravity Desktop 2.0** (with the `agy` CLI available for plugin validation).
-2. **Node.js >= 20** (Node 22 recommended).
-3. **Tailscale** installed and signed in on your desktop with **MagicDNS** and **HTTPS Certificates** enabled in the Tailscale Admin Console.
-   - Verify with `tailscale status --json` and confirm `CertDomains` is non-empty (e.g., `["my-mac.tail00000.ts.net"]`).
-4. *(Optional, for building the Android APK locally)* **JDK 21**, **Go** (with `GOTOOLCHAIN=auto`), **Android SDK 35**, and **Android NDK 26** (`26.3.11579264`).
+### Before You Start
+
+- **Antigravity Desktop 2.0** installed and launched at least once *(uses the official Sidecar + MCP App standard — zero CDP, zero Electron patching)*.
+- **Tailscale on desktop** signed in with **MagicDNS** and **HTTPS Certificates** enabled in the [Tailscale Admin DNS Console](https://login.tailscale.com/admin/dns) *(verify `CertDomains` is non-empty via `tailscale status --json`)*. **Your Android phone does NOT need the Tailscale app** — it embeds Go `tsnet` directly.
+- **Node.js >= 20** (Node 22 recommended; used by the plugin runtime and when building from source — prebuilt Release ZIPs skip `npm install`).
 
 ---
 
-## Quick Start
+### Step 1: Install the Desktop Plugin
 
-### 1. Install the Desktop Plugin
+#### Option 1: Ask Your AI Agent to Install (Recommended)
 
-```bash
-git clone https://github.com/teleJa/agy-mobile-bridge.git
+Copy and paste this prompt into **Antigravity**, **Claude Code**, **Codex**, or any agent that can run local commands:
+
+> Please install Antigravity Mobile Connect (`agy-mobile-bridge`) from https://github.com/teleJa/agy-mobile-bridge. Read `README.md` and `docs/INSTALL_AGENT.md` first, install using the unified installer (`install.sh` / `install.ps1`), preserve all other plugins, accounts, conversations, and existing bridge data, never force-quit Antigravity or edit `config.json`, verify with `agy plugin validate --strict`, and report the installed version and next steps.
+
+See the full step-by-step runbook in [docs/INSTALL_AGENT.md](./docs/INSTALL_AGENT.md).
+
+#### Option 2: One-Command CLI Install
+
+**From a Git clone** (automatically runs `npm ci && npm run build` when `plugin/dist/` is absent):
+
+```sh
+# macOS / Linux
+git clone --depth 1 https://github.com/teleJa/agy-mobile-bridge.git
 cd agy-mobile-bridge
-
-npm install
-npm run build
-npm run install-plugin
+sh ./install.sh
 ```
 
-1. Open **Antigravity Desktop** and navigate to **Plugins → Mobile Connect** in the left sidebar (or open it from any conversation's side panel).
-2. Click **Start Bridge** to start the local loopback server behind private **Tailscale Serve HTTPS** and generate a one-time QR code.
-3. Scan the QR code from the Android client below — or from any mobile browser on the same Tailnet.
+```powershell
+# Windows (PowerShell)
+git clone --depth 1 https://github.com/teleJa/agy-mobile-bridge.git
+cd agy-mobile-bridge
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+```
 
-### 2. Build or Install the Android App (Embedded `tsnet`)
+**From a prebuilt Release ZIP** (`agy-mobile-bridge-plugin-v*.zip` from [GitHub Releases](https://github.com/teleJa/agy-mobile-bridge/releases/latest) — includes compiled `plugin/dist/`, **zero `npm install`**):
 
-Prebuilt `arm64-v8a` APKs (`agy-mobile-connect-v<version>-arm64.apk`), Ed25519-signed `latest.json` update manifests, and `SHA256SUMS.txt` are published automatically on [GitHub Releases](https://github.com/teleJa/agy-mobile-bridge/releases) for tagged `v*` releases.
+```sh
+# macOS / Linux (inside the extracted directory)
+sh ./install.sh
+```
 
-#### Option A: Download from GitHub Releases (Recommended)
+```powershell
+# Windows PowerShell (inside the extracted directory)
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+```
 
-1. Download `agy-mobile-connect-v0.4.0-arm64.apk` from [GitHub Releases](https://github.com/teleJa/agy-mobile-bridge/releases) and install it on your Android 8.0+ (`arm64-v8a`) device.
-2. Subsequent upgrades are delivered automatically inside the app from GitHub Releases (signed with Ed25519 + persistent APK certificate pinning — zero manual uninstall/reinstall).
+- **Upgrade**: Re-run `sh ./install.sh` or `.\install.ps1` (or ask your Agent). Upgrades swap the plugin atomically and **preserve** `~/.gemini/antigravity/plugin_data/agy-mobile-bridge/` (paired devices, persisted default model, and audit logs) without touching `~/.gemini/config/config.json`. If an older Sidecar is already running, toggle **Mobile Connect** off and back on once in Customizations (or restart Antigravity).
+- **Uninstall**: Run `sh ./uninstall.sh` (macOS / Linux) or `powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1` (Windows). Your `plugin_data` is **preserved by default** (`--keep-settings` is also accepted as a friendly no-op); pass `--purge-data` (`-PurgeData` on Windows) to delete paired devices and saved settings too. Other plugins, accounts, `config.json`, and conversations are never touched.
 
-#### Option B: Build Locally (macOS `arm64`/`x86_64` & Linux `x86_64`)
+---
+
+### Step 2: Install Android App & Pair in 3 Steps
+
+1. **Download & install the Android APK**: Grab `agy-mobile-connect-vX.Y.Z-arm64.apk` from the [Latest Release](https://github.com/teleJa/agy-mobile-bridge/releases/latest) and install it on your Android 8.0+ (`arm64-v8a`) device — **zero Google Play Services (GMS)** and **zero phone Tailscale VPN app** needed.
+2. **Sign in to Tailscale once**: Open the Android app and tap **Sign in to Tailscale** once so the embedded `tsnet` node joins your Tailnet.
+3. **Start Bridge & Scan QR**: On desktop Antigravity, open **Plugins → Mobile Connect** in the left sidebar → click **Start Bridge** → tap **Scan QR** in the Android app and land straight in ChatUI!
+
+- **Mobile Browser / iOS Fallback**: Any mobile browser already connected to your Tailscale Tailnet can scan the same QR code to open the full Mobile PWA.
+- **Automatic In-App Updates**: Subsequent Android upgrades are delivered automatically inside the app from GitHub Releases (verified via Ed25519-signed `latest.json` + SHA-256 + signing-certificate pinning — zero manual uninstall/reinstall).
+
+<details>
+<summary><strong>Advanced: Build Android APK Locally / Remote SSH &amp; In-App Auto-Update Details</strong></summary>
+
+#### Build Android APK Locally (macOS `arm64`/`x86_64` & Linux `x86_64`)
+
+Requires **JDK 21**, **Go** (`GOTOOLCHAIN=auto`), **Android SDK 35**, and **Android NDK 26** (`26.3.11579264`):
 
 ```bash
 # Auto-detects ANDROID_HOME / NDK 26, compiles libagytsnet.so (arm64-v8a),
@@ -113,7 +146,7 @@ Prebuilt `arm64-v8a` APKs (`agy-mobile-connect-v<version>-arm64.apk`), Ed25519-s
 
 Use `--install` to push directly over `adb`, or `--persistent-signing` to keep a stable signing certificate across upgrades (see [android/README.md](./android/README.md)).
 
-#### Option C: Offload NDK / Gradle Build to a Remote SSH Host (Optional)
+#### Offload NDK / Gradle Build to a Remote SSH Host (Optional)
 
 ```bash
 ./android/scripts/build-remote.sh --host user@<remote-host>
@@ -121,17 +154,10 @@ Use `--install` to push directly over `adb`, or `--persistent-signing` to keep a
 REMOTE_HOST=user@<remote-host> ./android/scripts/build-remote.sh
 ```
 
-On first launch of the Android app, tap **Start** and complete the one-time Tailscale browser sign-in to register the embedded `tsnet` node on your Tailnet, then scan the desktop QR code.
+#### In-App Auto-Update Verification & Self-Hosted Fallback
 
-### 3. In-App Auto-Update (GitHub Releases + Ed25519 Signed Manifest)
-
-**Primary mechanism (GitHub Releases, default):**
-- On app start/resume (throttled to ≥ 15 min) or immediately via **Check for Updates** on the Status screen — even before signing in to Tailscale or scanning a desktop QR — the Android client queries `https://api.github.com/repos/teleJa/agy-mobile-bridge/releases/latest` directly over HTTPS.
-- It downloads the release's `latest.json` envelope and verifies its **Ed25519 signature** against the pinned release public key (`android/scripts/release-public-key.txt`), confirms `tag_name == "v" + versionName`, confirms `certSha256` matches the pinned release signing certificate (`android/scripts/release-signing-cert-sha256.txt`), and restricts redirects strictly to trusted HTTPS GitHub CDN hosts (blocking HTTP downgrade).
-- During download, Go streams the APK while verifying exact byte size and `SHA-256`; before committing to Android's `PackageInstaller`, Kotlin's `ApkVerifier` re-verifies on-disk `SHA-256`, `packageName`, strictly increasing `versionCode`, and **signing-certificate match** against the installed app.
-
-**Optional fallback (self-hosted desktop bridge over `tsnet`):**
-For custom local/fork builds without publishing a GitHub Release, you can still publish a persistently signed APK into `~/.gemini/antigravity/plugin_data/agy-mobile-bridge/updates/`:
+- **Primary mechanism (GitHub Releases, default)**: On app start/resume (throttled to ≥ 15 min) or immediately via **Check for Updates** on the Status screen — even before signing in to Tailscale or scanning a desktop QR — the Android client queries `https://api.github.com/repos/teleJa/agy-mobile-bridge/releases/latest` over HTTPS, verifies the **Ed25519 signature** on `latest.json` against `android/scripts/release-public-key.txt`, confirms `tag_name == "v" + versionName` and `certSha256` matches `android/scripts/release-signing-cert-sha256.txt`, restricts redirects to trusted HTTPS GitHub CDN hosts, streams the APK while checking byte size + `SHA-256`, and re-verifies on-disk `SHA-256`, `packageName`, strictly increasing `versionCode`, and **signing-certificate match** in Kotlin `ApkVerifier` before committing via Android `PackageInstaller`.
+- **Optional fallback (self-hosted desktop bridge over `tsnet`)**: For custom local/fork builds without publishing a GitHub Release, publish a persistently signed APK into `~/.gemini/antigravity/plugin_data/agy-mobile-bridge/updates/`:
 
 ```bash
 ./android/scripts/build-local.sh \
@@ -143,6 +169,20 @@ For custom local/fork builds without publishing a GitHub Release, you can still 
 ```
 
 > `build-remote.sh` also accepts `--version-code`, `--version-name`, and `--notes`, and atomically publishes `latest.apk` + `manifest.json` locally by default (pass `--no-publish` to skip). When an explicit `https://<host>.ts.net...` target origin is passed to the native updater, it falls back to `GET /api/app-update/latest` and `GET /api/app-update/apk` over encrypted `tsnet`.
+
+</details>
+
+<details>
+<summary><strong>FAQ &amp; Troubleshooting</strong></summary>
+
+- **Why does `Mobile Connect` appear under `Plugins` instead of the top navigation bar?**
+  `agy-mobile-bridge` follows the official zero-CDP **Antigravity MCP App + Sidecar** standard. It never injects scripts into Electron or requires `--remote-debugging-port`, so it registers cleanly under **Plugins → Mobile Connect** (and in any conversation's `+` side panel) with zero client patching.
+- **What if `Tailscale HTTPS` isn't enabled yet?**
+  Open the Tailscale Admin DNS Console at [https://login.tailscale.com/admin/dns](https://login.tailscale.com/admin/dns), enable **MagicDNS** and **HTTPS Certificates**, then run `tailscale status --json` on your desktop and confirm `CertDomains` is non-empty (e.g., `["my-mac.tail00000.ts.net"]`).
+- **How do upgrades reload the running Sidecar?**
+  Upgrading with `install.sh` / `install.ps1` replaces the plugin files atomically while keeping paired devices and settings intact. If the older Sidecar was already running, toggle **Mobile Connect** off and back on once in Antigravity Customizations (or restart Antigravity after finishing your current task) to start the updated Sidecar.
+
+</details>
 
 ---
 
@@ -169,6 +209,7 @@ For custom local/fork builds without publishing a GitHub Release, you can still 
 
 ## Documentation
 
+- [Agent Installation Guide](./docs/INSTALL_AGENT.md) — deterministic install, upgrade, validation, and uninstall runbook for AI coding agents
 - [Android Client Guide](./android/README.md) — embedded `tsnet` architecture, local/remote builds, persistent signing, and auto-update details
 - [Desktop Plugin Overview](./plugin/README.md) — Antigravity plugin manifest, MCP App panel, and sidecar details
 - [Security Policy](./SECURITY.md) — threat model, protocol hardening, and private vulnerability reporting

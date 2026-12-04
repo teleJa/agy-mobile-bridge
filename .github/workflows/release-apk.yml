@@ -43,6 +43,7 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "22"
+          cache: npm
 
       - name: Setup Go
         uses: actions/setup-go@v5
@@ -257,11 +258,66 @@ jobs:
         if: always()
         run: rm -f "${RUNNER_TEMP}/release.p12"
 
+      - name: Build and package desktop plugin ZIP
+        id: plugin_bundle
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+        run: |
+          set -euo pipefail
+          npm ci --no-audit --no-fund
+          npm run build
+
+          for req in \
+            plugin/plugin.json \
+            plugin/mcp_config.json \
+            plugin/sidecars/bridge/sidecar.json \
+            plugin/dist/bridge-sidecar.mjs \
+            plugin/dist/mcp-server.mjs \
+            plugin/dist/desktop-ui/panel.html \
+            plugin/dist/mobile-ui/index.html
+          do
+            if [ ! -f "${req}" ]; then
+              echo "Error: missing required plugin file ${req}" >&2
+              exit 1
+            fi
+          done
+
+          OUT_DIR="release-artifacts"
+          PLUGIN_ZIP_NAME="agy-mobile-bridge-plugin-v${VERSION_NAME}.zip"
+          STAGE_DIR="${RUNNER_TEMP}/agy-mobile-bridge-plugin-bundle"
+          rm -rf "${STAGE_DIR}"
+          mkdir -p "${OUT_DIR}" "${STAGE_DIR}/docs"
+
+          cp -R plugin "${STAGE_DIR}/plugin"
+          cp install.sh install.ps1 uninstall.sh uninstall.ps1 LICENSE "${STAGE_DIR}/"
+          cp docs/INSTALL_AGENT.md "${STAGE_DIR}/docs/INSTALL_AGENT.md"
+          chmod +x "${STAGE_DIR}/install.sh" "${STAGE_DIR}/uninstall.sh"
+
+          PLUGIN_ZIP_PATH="${PWD}/${OUT_DIR}/${PLUGIN_ZIP_NAME}"
+          rm -f "${PLUGIN_ZIP_PATH}"
+          (
+            cd "${STAGE_DIR}"
+            zip -rq "${PLUGIN_ZIP_PATH}" \
+              plugin \
+              install.sh \
+              install.ps1 \
+              uninstall.sh \
+              uninstall.ps1 \
+              docs/INSTALL_AGENT.md \
+              LICENSE
+          )
+          rm -rf "${STAGE_DIR}"
+
+          unzip -tq "${PLUGIN_ZIP_PATH}"
+          echo "Packaged ${OUT_DIR}/${PLUGIN_ZIP_NAME}"
+          echo "plugin_zip_name=${PLUGIN_ZIP_NAME}" >> "${GITHUB_OUTPUT}"
+
       - name: Verify APK signature, sign latest.json, and compute SHA256SUMS
         id: package
         env:
           APK_SRC: ${{ steps.gradle_build.outputs.apk_src }}
           APK_NAME: ${{ steps.gradle_build.outputs.apk_name }}
+          PLUGIN_ZIP_NAME: ${{ steps.plugin_bundle.outputs.plugin_zip_name }}
           VERSION_NAME: ${{ steps.version.outputs.version_name }}
           VERSION_CODE: ${{ steps.version.outputs.version_code }}
           RELEASE_NOTES: ${{ steps.version.outputs.notes }}
@@ -322,15 +378,16 @@ jobs:
 
           (
             cd "${OUT_DIR}"
+            SUM_FILES=("${APK_NAME}" "${PLUGIN_ZIP_NAME}")
             if [ -f latest.json ]; then
-              sha256sum "${APK_NAME}" latest.json > SHA256SUMS.txt
-            else
-              sha256sum "${APK_NAME}" > SHA256SUMS.txt
+              SUM_FILES+=(latest.json)
             fi
+            sha256sum "${SUM_FILES[@]}" > SHA256SUMS.txt
             cat SHA256SUMS.txt
           )
 
           test -f "${APK_PATH}"
+          test -f "${OUT_DIR}/${PLUGIN_ZIP_NAME}"
           test -f "${OUT_DIR}/SHA256SUMS.txt"
 
       - name: Upload workflow artifacts

@@ -66,43 +66,76 @@
 
 ---
 
-## 前置要求
+## 安装与上手
 
-1. **Antigravity Desktop 2.0**（包含用于严格校验插件的 `agy` CLI）。
-2. **Node.js >= 20**（推荐 Node 22）。
-3. 桌面端已安装并登录 **Tailscale**，且在 Tailscale Admin Console 中启用了 **MagicDNS** 与 **HTTPS Certificates**。
-   - 可在桌面终端执行 `tailscale status --json`，确认 `CertDomains` 非空（例如 `["my-mac.tail00000.ts.net"]`）。
-4. *（可选，仅本地构建 Android APK 需要）* **JDK 21**、**Go**（配合 `GOTOOLCHAIN=auto`）、**Android SDK 35** 与 **Android NDK 26**（`26.3.11579264`）。
+### 前置条件
+
+- **Antigravity Desktop 2.0**：已安装并至少启动过一次*（采用官方 Sidecar + MCP App 标准，零 CDP、零 Electron 魔改）*。
+- **桌面端 Tailscale**：已登录，且在 [Tailscale Admin DNS 控制台](https://login.tailscale.com/admin/dns) 启用了 **MagicDNS** 与 **HTTPS Certificates***（可在终端执行 `tailscale status --json` 确认 `CertDomains` 非空）*。**Android 手机端无需安装或开启 Tailscale App** —— 客户端已内置 Go `tsnet`。
+- **Node.js >= 20**（推荐 Node 22；用于插件运行时及源码构建 —— 使用预编译 Release ZIP 安装时完全跳过 `npm install`）。
 
 ---
 
-## 快速开始
+### 第一步：安装桌面端插件
 
-### 1. 安装桌面端插件
+#### 方式一：发给 Agent 自动安装（推荐）
 
-```bash
-git clone https://github.com/teleJa/agy-mobile-bridge.git
+把下面这段话直接复制发给 **Antigravity**、**Claude Code**、**Codex** 或其他可执行本地命令的 Agent：
+
+> 请帮我安装 Antigravity Mobile Connect（`agy-mobile-bridge`）：https://github.com/teleJa/agy-mobile-bridge 。先阅读 `README.md` 和 `docs/INSTALL_AGENT.md`，使用项目自带的统一安装脚本（`install.sh` / `install.ps1`）完成安装或覆盖升级。保留其他插件、账号、对话记录及已有配对数据，不要手动修改 `config.json`，也不要强制退出当前客户端。安装后执行 `agy plugin validate --strict` 校验并告诉我已安装版本号与后续步骤；如果是覆盖升级，最后提醒我开关一次插件生效。
+
+完整步骤与校验规范见 [Agent 安装指南](./docs/INSTALL_AGENT.md)。
+
+#### 方式二：命令行一键安装
+
+**从 Git 仓库安装**（未找到 `plugin/dist/` 时自动执行 `npm ci && npm run build`）：
+
+```sh
+# macOS / Linux
+git clone --depth 1 https://github.com/teleJa/agy-mobile-bridge.git
 cd agy-mobile-bridge
-
-npm install
-npm run build
-npm run install-plugin
+sh ./install.sh
 ```
 
-1. 打开 **Antigravity Desktop**，在左侧栏进入 **Plugins → Mobile Connect**（或在任意对话的右侧栏打开）。
-2. 点击 **启动连接（Start Bridge）**，插件会自动通过前台 **Tailscale Serve HTTPS** 暴露本地回环服务并生成一次性二维码。
-3. 使用下方的 Android 客户端或同一 Tailnet 下的任意手机浏览器扫码即可直连。
+```powershell
+# Windows (PowerShell)
+git clone --depth 1 https://github.com/teleJa/agy-mobile-bridge.git
+cd agy-mobile-bridge
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+```
 
-### 2. 构建或安装 Android 客户端（内置 `tsnet`）
+**从预编译 Release ZIP 安装**（从 [GitHub Releases](https://github.com/teleJa/agy-mobile-bridge/releases/latest) 下载 `agy-mobile-bridge-plugin-v*.zip` 并解压，内置编译产物 **免 `npm install`**）：
 
-带 `v*` 标签的版本会在 [GitHub Releases](https://github.com/teleJa/agy-mobile-bridge/releases) 自动附带持久化签名的 `arm64-v8a` APK（`agy-mobile-connect-v<version>-arm64.apk`）、Ed25519 签名清单 `latest.json` 与 `SHA256SUMS.txt`。
+```sh
+# macOS / Linux（在解压目录执行）
+sh ./install.sh
+```
 
-#### 方式 A：直接从 GitHub Releases 下载安装（推荐）
+```powershell
+# Windows PowerShell（在解压目录执行）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+```
 
-1. 在 [GitHub Releases](https://github.com/teleJa/agy-mobile-bridge/releases) 下载 `agy-mobile-connect-v0.4.0-arm64.apk` 并安装到 Android 8.0+（`arm64-v8a`）设备。
-2. 后续版本可在应用内直接从 GitHub Releases 自动检查并覆盖升级（同一持久化签名证书 + Ed25519 清单签名校验，无需卸载重装）。
+- **覆盖升级**：重新执行 `sh ./install.sh` 或 `.\install.ps1`（或直接发给 Agent 升级）。安装器采用临时目录原子替换插件，**完整保留** `~/.gemini/antigravity/plugin_data/agy-mobile-bridge/`（已配对设备、默认模型偏好与审计日志），且绝不修改 `~/.gemini/config/config.json`。若升级前旧版 Sidecar 已在运行，在 Antigravity 插件设置中关闭再开启一次 **Mobile Connect**（或重启 Antigravity）即可加载新版。
+- **卸载**：执行 `sh ./uninstall.sh`（macOS / Linux）或 `powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1`（Windows）。**默认保留 `plugin_data`**（同时兼容 `--keep-settings` 参数作为友好无操作项）；如需连同已配对设备与配置一并清理，请显式追加 `--purge-data`（Windows 为 `-PurgeData`）。卸载不会影响其他插件、账号、`config.json` 或原生对话记录。
 
-#### 方式 B：本机构建（支持 macOS `arm64`/`x86_64` 与 Linux `x86_64`）
+---
+
+### 第二步：安装安卓 App 并 3 步扫码连接
+
+1. **下载安装安卓 APK**：前往 [Latest Release](https://github.com/teleJa/agy-mobile-bridge/releases/latest) 下载 `agy-mobile-connect-vX.Y.Z-arm64.apk` 并安装到 Android 8.0+（`arm64-v8a`）手机 —— **免 Google Play 服务（GMS）**、**手机端免装 Tailscale VPN App**。
+2. **首次登录 Tailscale**：打开安卓 App，点击一次 **Sign in to Tailscale** 完成授权，让内置 `tsnet` 节点接入你的 Tailnet。
+3. **启动并扫码直连**：在桌面端 Antigravity 左侧栏进入 **Plugins → Mobile Connect** → 点击 **启动连接（Start Bridge）** → 在安卓 App 点击 **扫码连接（Scan QR）**，一步直达 ChatUI！
+
+- **手机浏览器 / iOS 备选方案**：任意已接入同一 Tailscale Tailnet 的手机浏览器扫码同样可直接使用完整 Mobile PWA。
+- **应用内自动更新**：后续安卓版本会在 App 内直接从 GitHub Releases 检查并覆盖升级（Ed25519 签名 `latest.json` + 双重 `SHA-256` + 签名证书固定校验，无需手动卸载重装）。
+
+<details>
+<summary><strong>进阶：本机 / 远端 SSH 构建 Android APK 与应用内更新机制详情</strong></summary>
+
+#### 本机构建 Android APK（支持 macOS `arm64`/`x86_64` 与 Linux `x86_64`）
+
+需预先准备 **JDK 21**、**Go**（`GOTOOLCHAIN=auto`）、**Android SDK 35** 与 **Android NDK 26**（`26.3.11579264`）：
 
 ```bash
 # 自动检测 ANDROID_HOME 与 NDK 26，交叉编译 libagytsnet.so (arm64-v8a)，
@@ -113,7 +146,7 @@ npm run install-plugin
 
 可追加 `--install` 通过 `adb` 直接安装到已连接手机，或使用 `--persistent-signing` 启用持久化签名以便后续应用内覆盖升级（详见 [android/README.md](./android/README.md)）。
 
-#### 方式 C：通过 SSH 委托远端构建机编译（可选）
+#### 通过 SSH 委托远端构建机编译（可选）
 
 ```bash
 ./android/scripts/build-remote.sh --host user@<remote-host>
@@ -121,17 +154,10 @@ npm run install-plugin
 REMOTE_HOST=user@<remote-host> ./android/scripts/build-remote.sh
 ```
 
-首次打开 Android 客户端时，点击启动并在浏览器中完成一次 Tailscale 登录授权即可将内置 `tsnet` 节点接入你的 Tailnet，随后扫码配对桌面端。
+#### 应用内自动更新安全校验与自托管回退通道
 
-### 3. 应用内自动更新（GitHub Releases + Ed25519 签名校验）
-
-**默认主通道（GitHub Releases）：**
-- 应用启动或恢复前台时静默检查（15 分钟节流），或在状态页随时点击**检查更新**立即触发 —— **无需等待 Tailscale 登录或扫码配对桌面**。
-- 原生 Go 更新引擎直连 HTTPS 请求 `https://api.github.com/repos/teleJa/agy-mobile-bridge/releases/latest`，拉取附件 `latest.json` 后使用内置公钥（`android/scripts/release-public-key.txt`）执行 **Ed25519 签名强校验**，校验 `tag_name == "v" + versionName`、校验 `certSha256` 匹配固定发布证书指纹（`android/scripts/release-signing-cert-sha256.txt`），且仅放行受信任的 GitHub HTTPS CDN 主机（禁止 HTTP 降级重定向）。
-- 下载阶段在 Go 层流式校验精确字节数与 `SHA-256`；安装前由 Kotlin 层 `ApkVerifier` 复算磁盘 `SHA-256` 并核验 `packageName`、`versionCode` 严格递增及**签名证书与当前已安装应用一致**，最后通过系统 `PackageInstaller` Session API 完成升级。
-
-**可选回退通道（经 `tsnet` 桌面端本地自托管）：**
-如需在本地或 Fork 仓库分发自定义构建，仍可将使用同一持久化签名证书构建的 APK 原子发布到桌面端插件数据目录（`~/.gemini/antigravity/plugin_data/agy-mobile-bridge/updates/`）：
+- **默认主通道（GitHub Releases）**：应用启动或恢复前台时静默检查（15 分钟节流），或在状态页随时点击**检查更新**立即触发 —— **无需等待 Tailscale 登录或扫码配对桌面**。原生 Go 更新引擎直连 HTTPS 请求 `https://api.github.com/repos/teleJa/agy-mobile-bridge/releases/latest`，使用内置公钥（`android/scripts/release-public-key.txt`）对 `latest.json` 执行 **Ed25519 签名强校验**，校验 `tag_name == "v" + versionName` 与 `certSha256` 匹配固定发布证书指纹（`android/scripts/release-signing-cert-sha256.txt`），仅放行受信任的 GitHub HTTPS CDN 主机；下载阶段流式校验字节数与 `SHA-256`，安装前由 Kotlin `ApkVerifier` 复算磁盘 `SHA-256` 并核验 `packageName`、`versionCode` 严格递增及**签名证书一致**后通过系统 `PackageInstaller` 升级。
+- **可选回退通道（经 `tsnet` 桌面端本地自托管）**：如需在本地或 Fork 仓库分发自定义构建，可将持久化签名的 APK 原子发布到 `~/.gemini/antigravity/plugin_data/agy-mobile-bridge/updates/`：
 
 ```bash
 ./android/scripts/build-local.sh \
@@ -143,6 +169,20 @@ REMOTE_HOST=user@<remote-host> ./android/scripts/build-remote.sh
 ```
 
 > `build-remote.sh` 同样支持 `--version-code`、`--version-name` 与 `--notes`，并默认在拉回 APK 后原子发布本地 `latest.apk` 与 `manifest.json`（传入 `--no-publish` 可跳过）。当显式传入 `https://<host>.ts.net...` 桌面端地址时，原生更新引擎会回退到经加密 `tsnet` 请求 `GET /api/app-update/latest` 与 `GET /api/app-update/apk`。
+
+</details>
+
+<details>
+<summary><strong>常见问题与排查（FAQ）</strong></summary>
+
+- **为什么 `Mobile Connect` 出现在 `Plugins` 侧栏，而不是顶部导航栏？**
+  项目严格遵循官方零 CDP 的 **Antigravity MCP App + Sidecar** 插件规范，无需向 Electron 注入代码、无需 `--remote-debugging-port`、也无需强行重启客户端，因此规范地注册在左侧栏 **Plugins → Mobile Connect**（以及任意对话右侧栏 `+` 菜单）中。
+- **如果还没有开启 `Tailscale HTTPS` 怎么办？**
+  打开 Tailscale Admin DNS 控制台 [https://login.tailscale.com/admin/dns](https://login.tailscale.com/admin/dns)，启用 **MagicDNS** 与 **HTTPS Certificates**，随后在桌面端执行 `tailscale status --json` 确认 `CertDomains` 非空（例如 `["my-mac.tail00000.ts.net"]`）。
+- **覆盖升级后如何让正在运行的 Sidecar 重新加载新版？**
+  `install.sh` / `install.ps1` 会原子替换插件目录并自动保留已配对设备与默认模型配置。如果升级前旧版 Sidecar 已在运行，在 Antigravity 插件自定义面板中关闭再开启一次 **Mobile Connect**（或在当前任务完成后重启 Antigravity）即可加载新版 Sidecar。
+
+</details>
 
 ---
 
@@ -169,6 +209,7 @@ REMOTE_HOST=user@<remote-host> ./android/scripts/build-remote.sh
 
 ## 相关文档
 
+- [Agent 安装指南](./docs/INSTALL_AGENT.md) — 面向 AI 编程 Agent 的标准安装、升级、校验与卸载手册
 - [Android 客户端文档](./android/README.md) — 内置 `tsnet` 架构、本地/远端构建、持久化签名与自动更新说明
 - [桌面端插件说明](./plugin/README.md) — 插件清单、MCP App 控制面板与 Sidecar 概览
 - [安全策略](./SECURITY.md) — 威胁模型、纵深安全设计与私密漏洞上报方式
