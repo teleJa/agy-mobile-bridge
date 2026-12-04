@@ -5,7 +5,7 @@ English | [简体中文](./README.zh-CN.md)
 [![CI](https://github.com/teleJa/agy-mobile-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/teleJa/agy-mobile-bridge/actions/workflows/ci.yml)
 [![Release APK](https://github.com/teleJa/agy-mobile-bridge/actions/workflows/release-apk.yml/badge.svg)](https://github.com/teleJa/agy-mobile-bridge/actions/workflows/release-apk.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-[![Version](https://img.shields.io/badge/version-v0.3.0-brightgreen.svg)](https://github.com/teleJa/agy-mobile-bridge/releases)
+[![Version](https://img.shields.io/badge/version-v0.4.0-brightgreen.svg)](https://github.com/teleJa/agy-mobile-bridge/releases)
 
 Control desktop **Antigravity 2.0** directly from your **Android phone with embedded Go `tsnet`** (no external phone VPN app required) — or from any mobile browser on your Tailscale Tailnet. Scan a one-time QR code on your desktop to stream live conversations, thinking/tool steps, artifacts, and read-only Git diffs with **zero cloud relay**, **zero public internet exposure**, and **zero invasive Electron patching**.
 
@@ -18,7 +18,7 @@ Control desktop **Antigravity 2.0** directly from your **Android phone with embe
 </p>
 
 <p align="center">
-  <a href="https://github.com/teleJa/agy-mobile-bridge/releases/download/v0.3.0/agy-mobile-connect-demo.mp4">▶ Watch / Download HD MP4 Demo (1280×720)</a>
+  <a href="https://github.com/teleJa/agy-mobile-bridge/releases/download/v0.4.0/agy-mobile-connect-demo.mp4">▶ Watch / Download HD MP4 Demo (1280×720)</a>
 </p>
 
 ---
@@ -33,9 +33,9 @@ Control desktop **Antigravity 2.0** directly from your **Android phone with embe
 
 ### Mobile Client (Android Embedded `tsnet` / Mobile PWA)
 
-| Conversations (Dark) | Live Chat & Steps (Light) | Read-Only Git Diff (Dark) |
+| Zero-Modal New Chat (Dark) | Active Chat & Steps (Light) | Workspace Git Diff Sheet (Dark) |
 | :---: | :---: | :---: |
-| <img src="./docs/media/mobile-home-dark.png" alt="Mobile Conversation List — Dark Theme" width="260" /> | <img src="./docs/media/mobile-chat-light.png" alt="Mobile Live Chat — Light Theme" width="260" /> | <img src="./docs/media/mobile-diff-dark.png" alt="Mobile Git Diff Viewer — Dark Theme" width="260" /> |
+| <img src="./docs/media/mobile-home-dark.png" alt="Mobile Zero-Modal New Chat Canvas — Dark Theme" width="260" /> | <img src="./docs/media/mobile-chat-light.png" alt="Mobile Active Chat & Live Steps — Light Theme" width="260" /> | <img src="./docs/media/mobile-diff-dark.png" alt="Mobile Workspace Sheet Git Diff — Dark Theme" width="260" /> |
 
 ---
 
@@ -57,10 +57,10 @@ Antigravity Mobile Connect uses the official **Antigravity Plugin Sidecar + MCP 
 
 | Area | Capabilities |
 | ---- | ------------ |
-| **Desktop Control Panel** | Official MCP App embedded in **Plugins → Mobile Connect** (full-page) and conversation side pane (`+` menu). One-click Start/Stop, QR regeneration, Read-Only Monitor Mode toggle, and instant per-device or global session revocation. |
+| **Desktop Control Panel** | Official MCP App embedded in **Plugins → Mobile Connect** (full-page) and conversation side pane (`+` menu). One-click Start/Stop, QR regeneration, **persisted Default Model selector** (live-synced to mobile over WebSocket), Read-Only Monitor Mode toggle, and instant per-device or global session revocation. |
 | **Zero-VPN Android App** | Native Kotlin + Material 3 DayNight + WebView client (`work.tbruce.agymobile`) embedding Go `tsnet` (`libagytsnet.so`). Connects directly to your Tailnet without occupying Android's system VPN slot or requiring Google Play Services. |
-| **Mobile PWA** | Responsive web workspace usable inside the Android app or any mobile browser (iOS / Android) connected to your Tailscale Tailnet. |
-| **Live Desktop Sync** | Browse workspaces and desktop conversations, start new conversations, send follow-up instructions via `agentapi send-message`, stream incremental `transcript.jsonl` steps over WebSocket, preview Markdown/image artifacts, and inspect read-only `git diff`. |
+| **Zero-Modal Mobile ChatUI** | Responsive ChatGPT/Claude-style mobile workspace (Android WebView or any Tailnet mobile browser): lands directly on a **zero-modal New Chat canvas** with project & model composer pills and starter cards, switches sessions via a **slide-over History Drawer**, and opens Artifacts & read-only `git diff` in an on-demand **Workspace Sheet**. |
+| **Live Desktop Sync** | Start new conversations with your synced default or per-chat model, send follow-up instructions via `agentapi send-message`, stream incremental `transcript.jsonl` thinking/tool steps over WebSocket, preview Markdown/image artifacts, and inspect read-only `git diff` snapshots. |
 | **In-App Auto-Update** | Checks [GitHub Releases](https://github.com/teleJa/agy-mobile-bridge/releases) directly over HTTPS (no `tsnet` login or paired desktop required), verifies the **Ed25519-signed `latest.json` manifest** + `SHA-256` + **APK signing-certificate pinning**, and installs via Android `PackageInstaller`. Optional self-hosted desktop bridge updates over `tsnet` remain supported as a fallback. |
 | **Defense-in-Depth Security** | Default-off bridge, single-use 256-bit CSPRNG `#fragment` QR codes (180s TTL, 5-fail auto-burn), `HttpOnly; Secure; SameSite=Strict` cookies + in-memory `x-csrf-token`, strict `Host`/`Origin`/CSP checks, `0600` atomic storage, and sanitized `audit.jsonl`. See [SECURITY.md](./SECURITY.md). |
 
@@ -99,7 +99,7 @@ Prebuilt `arm64-v8a` APKs (`agy-mobile-connect-v<version>-arm64.apk`), Ed25519-s
 
 #### Option A: Download from GitHub Releases (Recommended)
 
-1. Download `agy-mobile-connect-v0.3.0-arm64.apk` from [GitHub Releases](https://github.com/teleJa/agy-mobile-bridge/releases) and install it on your Android 8.0+ (`arm64-v8a`) device.
+1. Download `agy-mobile-connect-v0.4.0-arm64.apk` from [GitHub Releases](https://github.com/teleJa/agy-mobile-bridge/releases) and install it on your Android 8.0+ (`arm64-v8a`) device.
 2. Subsequent upgrades are delivered automatically inside the app from GitHub Releases (signed with Ed25519 + persistent APK certificate pinning — zero manual uninstall/reinstall).
 
 #### Option B: Build Locally (macOS `arm64`/`x86_64` & Linux `x86_64`)
@@ -136,8 +136,8 @@ For custom local/fork builds without publishing a GitHub Release, you can still 
 ```bash
 ./android/scripts/build-local.sh \
   --persistent-signing \
-  --version-code 4 \
-  --version-name 0.4.0 \
+  --version-code 5 \
+  --version-name 0.5.0 \
   --notes "Custom local build" \
   --publish
 ```

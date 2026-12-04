@@ -5,7 +5,7 @@
 [![CI](https://github.com/teleJa/agy-mobile-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/teleJa/agy-mobile-bridge/actions/workflows/ci.yml)
 [![Release APK](https://github.com/teleJa/agy-mobile-bridge/actions/workflows/release-apk.yml/badge.svg)](https://github.com/teleJa/agy-mobile-bridge/actions/workflows/release-apk.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-[![Version](https://img.shields.io/badge/version-v0.3.0-brightgreen.svg)](https://github.com/teleJa/agy-mobile-bridge/releases)
+[![Version](https://img.shields.io/badge/version-v0.4.0-brightgreen.svg)](https://github.com/teleJa/agy-mobile-bridge/releases)
 
 通过内置 Go `tsnet` 的原生 **Android 客户端（手机端免安装/免常驻外部 VPN）**，或同一 Tailscale Tailnet 下的任意手机浏览器，直接扫码控制桌面端 **Antigravity 2.0**。实时同步桌面对话、思考与工具步骤、产出物与只读 Git Diff —— **零云端中转**、**零公网端口暴露**、**零侵入式 Electron 魔改**。
 
@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/teleJa/agy-mobile-bridge/releases/download/v0.3.0/agy-mobile-connect-demo.mp4">▶ 观看 / 下载高清 MP4 演示视频 (1280×720)</a>
+  <a href="https://github.com/teleJa/agy-mobile-bridge/releases/download/v0.4.0/agy-mobile-connect-demo.mp4">▶ 观看 / 下载高清 MP4 演示视频 (1280×720)</a>
 </p>
 
 ---
@@ -33,9 +33,9 @@
 
 ### 移动端客户端（Android 内置 `tsnet` / Mobile PWA）
 
-| 对话列表（深色） | 实时对话与步骤流（浅色） | 只读 Git Diff（深色） |
+| 零弹窗新建对话（深色） | 实时对话与步骤流（浅色） | 工作区 Git Diff 抽屉（深色） |
 | :---: | :---: | :---: |
-| <img src="./docs/media/mobile-home-dark.png" alt="移动端对话列表 — 深色主题" width="260" /> | <img src="./docs/media/mobile-chat-light.png" alt="移动端实时对话 — 浅色主题" width="260" /> | <img src="./docs/media/mobile-diff-dark.png" alt="移动端只读 Git Diff — 深色主题" width="260" /> |
+| <img src="./docs/media/mobile-home-dark.png" alt="移动端零弹窗新建对话画布 — 深色主题" width="260" /> | <img src="./docs/media/mobile-chat-light.png" alt="移动端实时对话与步骤流 — 浅色主题" width="260" /> | <img src="./docs/media/mobile-diff-dark.png" alt="移动端工作区 Git Diff 抽屉 — 深色主题" width="260" /> |
 
 ---
 
@@ -57,10 +57,10 @@
 
 | 模块 | 能力说明 |
 | ---- | -------- |
-| **桌面端控制面板** | 官方 MCP App 深度集成在左侧栏 **Plugins → Mobile Connect**（全宽视图）及对话右侧栏（`+` 菜单）。支持一键启停、刷新二维码、切换只读监控模式，以及单设备/全部设备即时吊销。 |
+| **桌面端控制面板** | 官方 MCP App 深度集成在左侧栏 **Plugins → Mobile Connect**（全宽视图）及对话右侧栏（`+` 菜单）。支持一键启停、刷新二维码、**持久化默认新建模型设置**（与手机端实时 WebSocket 双向同步）、切换只读监控模式，以及单设备/全部设备即时吊销。 |
 | **免 VPN Android 客户端** | 原生 Kotlin + Material 3 DayNight + WebView 客户端（`work.tbruce.agymobile`），内置 Go `tsnet`（`libagytsnet.so`）与离线 ZXing 扫码器，不占用系统 VPN 通道、零 Google Play Services 依赖。 |
-| **跨平台 Mobile PWA** | 移动端响应式工作台，既可在 Android 客户端内运行，也可由同一 Tailnet 下的任意 iOS/Android 浏览器扫码直连。 |
-| **桌面对话实时同步** | 浏览工作区与桌面对话、新建对话、通过 `agentapi send-message` 追加后续指令、基于 `transcript.jsonl` 增量推送步骤与运行状态、预览 Markdown/图片产出物、查看项目只读 `git diff`。 |
+| **零弹窗移动 ChatUI** | ChatGPT/Claude 风格现代移动端工作台（Android WebView 或同一 Tailnet 下任意手机浏览器）：打开即达**零弹窗新建对话画布**（底部集成项目与模型胶囊 + 快捷卡片），通过**左侧滑出历史抽屉**切换分组对话，按需呼出**工作区底部抽屉**查阅产出物与只读 `git diff`。 |
+| **桌面对话实时同步** | 使用桌面/手机同步的默认模型或临时指定模型发起新对话、通过 `agentapi send-message` 追加后续指令、基于 `transcript.jsonl` 增量推送思考/工具步骤与运行状态、预览 Markdown/图片产出物并查看项目只读 `git diff`。 |
 | **应用内自动更新** | 默认直连 [GitHub Releases](https://github.com/teleJa/agy-mobile-bridge/releases)（无需先登录 `tsnet` 或扫码配对桌面），对 `latest.json` 执行 **Ed25519 签名校验**、对 APK 执行双重 `SHA-256` 与**签名证书固定校验**，通过系统 `PackageInstaller` 平滑升级；同时保留经 `tsnet` 桌面端自托管更新作为可选回退通道。 |
 | **纵深安全防线** | 默认关闭（未启动零端口暴露）、`#fragment` 单次 256-bit CSPRNG 二维码（180 秒过期 + 5 次失败自动熔断）、`HttpOnly; Secure; SameSite=Strict` Cookie + 内存态 `x-csrf-token`、严格 `Host`/`Origin`/CSP 校验、`0600` 原子持久化与脱敏 `audit.jsonl`。详见 [SECURITY.md](./SECURITY.md)。 |
 
@@ -99,7 +99,7 @@ npm run install-plugin
 
 #### 方式 A：直接从 GitHub Releases 下载安装（推荐）
 
-1. 在 [GitHub Releases](https://github.com/teleJa/agy-mobile-bridge/releases) 下载 `agy-mobile-connect-v0.3.0-arm64.apk` 并安装到 Android 8.0+（`arm64-v8a`）设备。
+1. 在 [GitHub Releases](https://github.com/teleJa/agy-mobile-bridge/releases) 下载 `agy-mobile-connect-v0.4.0-arm64.apk` 并安装到 Android 8.0+（`arm64-v8a`）设备。
 2. 后续版本可在应用内直接从 GitHub Releases 自动检查并覆盖升级（同一持久化签名证书 + Ed25519 清单签名校验，无需卸载重装）。
 
 #### 方式 B：本机构建（支持 macOS `arm64`/`x86_64` 与 Linux `x86_64`）
@@ -136,8 +136,8 @@ REMOTE_HOST=user@<remote-host> ./android/scripts/build-remote.sh
 ```bash
 ./android/scripts/build-local.sh \
   --persistent-signing \
-  --version-code 4 \
-  --version-name 0.4.0 \
+  --version-code 5 \
+  --version-name 0.5.0 \
   --notes "本地自定义构建" \
   --publish
 ```
