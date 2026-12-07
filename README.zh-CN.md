@@ -5,7 +5,7 @@
 [![CI](https://github.com/teleJa/agy-mobile-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/teleJa/agy-mobile-bridge/actions/workflows/ci.yml)
 [![Release APK](https://github.com/teleJa/agy-mobile-bridge/actions/workflows/release-apk.yml/badge.svg)](https://github.com/teleJa/agy-mobile-bridge/actions/workflows/release-apk.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-[![Version](https://img.shields.io/badge/version-v0.4.0-brightgreen.svg)](https://github.com/teleJa/agy-mobile-bridge/releases)
+[![Version](https://img.shields.io/badge/version-v0.4.1-brightgreen.svg)](https://github.com/teleJa/agy-mobile-bridge/releases)
 
 通过内置 Go `tsnet` 的原生 **Android 客户端（手机端免安装/免常驻外部 VPN）**，或同一 Tailscale Tailnet 下的任意手机浏览器，直接扫码控制桌面端 **Antigravity 2.0**。实时同步桌面对话、思考与工具步骤、产出物与只读 Git Diff —— **零云端中转**、**零公网端口暴露**、**零侵入式 Electron 魔改**。
 
