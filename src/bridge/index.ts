@@ -59,6 +59,8 @@ const TAILSCALE_DETECT_CACHE_MS = 5_000;
 interface PersistedSettings {
   version: 1;
   readOnly: boolean;
+  autoStart: boolean;
+  autoStartOptOut?: boolean;
   defaultModel: string;
   defaultProjectMode: DefaultProjectMode;
 }
@@ -105,6 +107,8 @@ export class BridgeController implements BridgeControlHandler {
   private state: BridgeState = 'stopped';
   private startedAt: string | null = null;
   private readOnly = false;
+  private autoStart = false;
+  private autoStartOptOut = false;
   private defaultModel: string = DEFAULT_MODEL_ID;
   private defaultProjectMode: DefaultProjectMode = DEFAULT_PROJECT_MODE;
   private lastError: string | null = null;
@@ -153,6 +157,12 @@ export class BridgeController implements BridgeControlHandler {
       if (typeof parsed.readOnly === 'boolean') {
         this.readOnly = parsed.readOnly;
       }
+      if (typeof parsed.autoStart === 'boolean') {
+        this.autoStart = parsed.autoStart;
+      }
+      if (typeof parsed.autoStartOptOut === 'boolean') {
+        this.autoStartOptOut = parsed.autoStartOptOut;
+      }
       const validModel = validateModelId(parsed.defaultModel);
       if (validModel) {
         this.defaultModel = validModel;
@@ -170,10 +180,16 @@ export class BridgeController implements BridgeControlHandler {
     const payload: PersistedSettings = {
       version: 1,
       readOnly: this.readOnly,
+      autoStart: this.autoStart,
+      ...(this.autoStartOptOut ? { autoStartOptOut: true } : {}),
       defaultModel: this.defaultModel,
       defaultProjectMode: this.defaultProjectMode,
     };
     atomicWritePrivateFile(this.settingsPath, JSON.stringify(payload, null, 2));
+  }
+
+  isAutoStartEnabled(): boolean {
+    return this.autoStart;
   }
 
   private getBridgeSettingsSnapshot(): MobileSettingsResponse {
@@ -224,6 +240,7 @@ export class BridgeController implements BridgeControlHandler {
       pid: process.pid,
       startedAt: this.startedAt,
       readOnly: this.readOnly,
+      autoStart: this.autoStart,
       defaultModel: this.defaultModel,
       defaultProjectMode: this.defaultProjectMode,
       transport: this.transportInfo,
@@ -266,6 +283,10 @@ export class BridgeController implements BridgeControlHandler {
             this.saveSettings();
             this.httpServer?.broadcastBridgeSettings(this.getBridgeSettingsSnapshot());
             this.audit.log('read_only_changed', { readOnly: this.readOnly });
+          }
+          if (requestedMode === 'tailscale' && !this.autoStart && !this.autoStartOptOut) {
+            this.autoStart = true;
+            this.saveSettings();
           }
           return this.buildStatusSnapshot(await this.getTailscaleDetection(false));
         }
@@ -311,12 +332,18 @@ export class BridgeController implements BridgeControlHandler {
         this.startedAt = new Date(this.now()).toISOString();
         this.lastError = null;
 
+        if (info.mode === 'tailscale' && !this.autoStartOptOut && !this.autoStart) {
+          this.autoStart = true;
+          this.saveSettings();
+        }
+
         this.auth.generatePairingQr(info.origin);
         this.audit.log('bridge_started', {
           mode: info.mode,
           origin: info.origin,
           httpsPort: info.httpsPort,
           readOnly: this.readOnly,
+          autoStart: this.autoStart,
         });
 
         return this.buildStatusSnapshot(await this.getTailscaleDetection(true));
@@ -365,9 +392,37 @@ export class BridgeController implements BridgeControlHandler {
 
   async stop(params: ControlStopRequest = {}): Promise<BridgeStatus> {
     return this.runSerialized(async () => {
+      if (this.autoStart || this.autoStartOptOut) {
+        this.autoStart = false;
+        this.autoStartOptOut = false;
+        this.saveSettings();
+      }
       await this.stopInternal(params);
       return this.buildStatusSnapshot(await this.getTailscaleDetection(false));
     });
+  }
+
+  /**
+   * Called by the sidecar entrypoint right after ControlApiServer starts.
+   * When persisted `autoStart` is enabled, automatically resumes the Tailscale
+   * bridge in the background without ever crashing the sidecar if Tailscale is
+   * temporarily offline.
+   */
+  async boot(): Promise<boolean> {
+    if (!this.autoStart) {
+      return false;
+    }
+    try {
+      await this.start({ mode: 'tailscale' });
+      return true;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (this.state === 'error') {
+        this.lastError = `启动时自动开启 Tailscale 桥接失败（请检查 Tailscale 是否在线）：${message}`;
+      }
+      console.error(`[${SIDECAR_ID}] auto-start failed (non-fatal): ${message}`);
+      return false;
+    }
   }
 
   private async stopInternal(params: ControlStopRequest): Promise<void> {
@@ -419,6 +474,16 @@ export class BridgeController implements BridgeControlHandler {
       this.saveSettings();
       this.httpServer?.broadcastBridgeSettings(this.getBridgeSettingsSnapshot());
       this.audit.log('read_only_changed', { readOnly });
+      return this.buildStatusSnapshot(await this.getTailscaleDetection(false));
+    });
+  }
+
+  async setAutoStart(autoStart: boolean): Promise<BridgeStatus> {
+    return this.runSerialized(async () => {
+      this.autoStart = autoStart;
+      this.autoStartOptOut = !autoStart;
+      this.saveSettings();
+      this.audit.log('auto_start_changed', { autoStart });
       return this.buildStatusSnapshot(await this.getTailscaleDetection(false));
     });
   }
@@ -495,7 +560,10 @@ export class BridgeController implements BridgeControlHandler {
   }
 
   async dispose(): Promise<void> {
-    await this.stop({ revokeAll: false });
+    // Graceful shutdown (SIGINT/SIGTERM) stops the live transport WITHOUT clearing persisted autoStart.
+    await this.runSerialized(async () => {
+      await this.stopInternal({ revokeAll: false });
+    });
     await this.backend.dispose?.();
   }
 }
@@ -536,9 +604,16 @@ export async function runBridgeSidecar(): Promise<void> {
   });
 
   const controlInfo = await controlApi.start();
-  console.error(
-    `[${SIDECAR_ID}] sidecar booted in STOPPED state (pid=${controlInfo.pid}, controlPort=${controlInfo.port}, dataDir=${dataDir})`,
-  );
+  if (controller.isAutoStartEnabled()) {
+    console.error(
+      `[${SIDECAR_ID}] sidecar booted with autoStart=true (pid=${controlInfo.pid}, controlPort=${controlInfo.port}, dataDir=${dataDir}); resuming Tailscale bridge in background...`,
+    );
+    void controller.boot();
+  } else {
+    console.error(
+      `[${SIDECAR_ID}] sidecar booted in STOPPED state (pid=${controlInfo.pid}, controlPort=${controlInfo.port}, dataDir=${dataDir})`,
+    );
+  }
 
   let shuttingDown = false;
   const shutdown = async (signal: string): Promise<void> => {

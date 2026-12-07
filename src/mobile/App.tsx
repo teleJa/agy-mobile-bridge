@@ -15,6 +15,7 @@ import type {
   WsServerEvent,
 } from '../shared/types.js';
 import {
+  classifySessionCheckError,
   getFriendlyErrorMessage,
   getSessionMe,
   listConversations,
@@ -146,14 +147,19 @@ export function App() {
     attemptKey: 1,
   }));
   const [route, setRoute] = useState<RouteState>(() => parseRoute(window.location.pathname));
-  const [authStatus, setAuthStatus] = useState<'checking' | 'authenticated' | 'unpaired'>(() =>
-    initialBootstrap.isPairRoute ? 'unpaired' : 'checking',
-  );
+  const [authStatus, setAuthStatus] = useState<
+    'checking' | 'authenticated' | 'unpaired' | 'unreachable'
+  >(() => (initialBootstrap.isPairRoute ? 'unpaired' : 'checking'));
   const [session, setSession] = useState<SessionState | null>(null);
   const [unpairedNotice, setUnpairedNotice] = useState<{
     kind: UnpairedNoticeKind;
     message?: string | null;
   }>({ kind: null });
+  const [unreachableInfo, setUnreachableInfo] = useState<{
+    status: number;
+    code: string;
+    message: string;
+  } | null>(null);
 
   const [themeMode, setThemeMode] = useState<ThemeMode>(loadThemePreference);
   const [wsStatus, setWsStatus] = useState<WsConnectionStatus>('offline');
@@ -306,6 +312,7 @@ export function App() {
       setDraftProjectId(nextProjectMode === 'none' ? '' : loadLastProjectId());
       setDraftModelOverride(null);
       setUnpairedNotice({ kind: null });
+      setUnreachableInfo(null);
       setAuthStatus('authenticated');
       if (replaceToHome) {
         navigate('/', true);
@@ -319,10 +326,25 @@ export function App() {
     try {
       const me = await getSessionMe();
       handleAuthenticated(me, window.location.pathname === MOBILE_ROUTES.PAIR_PAGE);
-    } catch {
+    } catch (err) {
       setCsrfToken(null);
       setSession(null);
-      setAuthStatus('unpaired');
+      const classified = classifySessionCheckError(err);
+      if (classified.kind === 'unreachable') {
+        setUnreachableInfo({
+          status: classified.status,
+          code: classified.code,
+          message: classified.message,
+        });
+        setAuthStatus('unreachable');
+      } else {
+        setUnreachableInfo(null);
+        setUnpairedNotice({
+          kind: classified.noticeKind,
+          message: classified.message,
+        });
+        setAuthStatus('unpaired');
+      }
     }
   }, [handleAuthenticated]);
 
@@ -737,7 +759,26 @@ export function App() {
     );
   }
 
-  // 3. Unpaired / revoked / logged-out onboarding screen
+  // 3. Desktop bridge unreachable / 502 / network offline screen (distinct from unpaired/401)
+  if (authStatus === 'unreachable') {
+    return (
+      <PairScreen
+        mode="unreachable"
+        pairCode={null}
+        noticeKind={null}
+        unreachableInfo={unreachableInfo}
+        onAuthenticated={handleAuthenticated}
+        onRetrySessionCheck={() => void checkSession()}
+        onSwitchToUnpaired={() => {
+          setUnreachableInfo(null);
+          setUnpairedNotice({ kind: null });
+          setAuthStatus('unpaired');
+        }}
+      />
+    );
+  }
+
+  // 4. Unpaired / revoked / logged-out onboarding screen
   if (authStatus !== 'authenticated' || !session) {
     return (
       <PairScreen

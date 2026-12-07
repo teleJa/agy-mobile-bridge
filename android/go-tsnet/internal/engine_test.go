@@ -136,8 +136,8 @@ func TestEngineConnectProbeDisconnectAndLogs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ProbeTarget failed: %v", err)
 	}
-	if !probe.Reachable || probe.StatusCode != http.StatusOK {
-		t.Errorf("ProbeTarget = %+v, want Reachable=true StatusCode=200", probe)
+	if !probe.Reachable || probe.StatusCode != http.StatusOK || probe.Error != "" {
+		t.Errorf("ProbeTarget = %+v, want Reachable=true StatusCode=200 Error=\"\"", probe)
 	}
 
 	// NotifyNetworkChanged must not crash and must preserve running state.
@@ -168,8 +168,8 @@ func TestEngineConnectProbeDisconnectAndLogs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ProbeTarget unreachable should return result, not error: %v", err)
 	}
-	if probeFail.Reachable || probeFail.StatusCode != 0 {
-		t.Errorf("ProbeTarget unreachable = %+v, want Reachable=false StatusCode=0", probeFail)
+	if probeFail.Reachable || probeFail.StatusCode != 0 || probeFail.Error != errMsgConnectTimeout {
+		t.Errorf("ProbeTarget unreachable = %+v, want Reachable=false StatusCode=0 Error=%q", probeFail, errMsgConnectTimeout)
 	}
 
 	// LogoutAndReset wipes <filesDir>/tsnet cleanly.
@@ -210,4 +210,53 @@ func TestCappedLogFileTrimsOnOverflow(t *testing.T) {
 	if info.Size() > 256 {
 		t.Errorf("capped log file size = %d, want <= 256", info.Size())
 	}
+}
+
+func TestProbeTargetErrorClassification(t *testing.T) {
+	t.Run("connection refused classifies as desktop bridge not started", func(t *testing.T) {
+		e := NewEngine()
+		e.mu.Lock()
+		e.dialFn = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return nil, errors.New("connect tcp 100.64.0.10:8443: connection was refused")
+		}
+		e.mu.Unlock()
+
+		probe, err := e.ProbeTarget("https://mac.tail123.ts.net:8443")
+		if err != nil {
+			t.Fatalf("ProbeTarget returned unexpected Go error: %v", err)
+		}
+		if probe.Reachable || probe.StatusCode != 0 {
+			t.Fatalf("probe = %+v, want Reachable=false StatusCode=0", probe)
+		}
+		if probe.Error != errMsgBridgeNotStarted {
+			t.Errorf("probe.Error = %q, want %q", probe.Error, errMsgBridgeNotStarted)
+		}
+		if strings.Contains(probe.Error, "connect tcp") {
+			t.Errorf("probe.Error should not expose raw dial string: %q", probe.Error)
+		}
+	})
+
+	t.Run("non-2xx 502 health status populates actionable error", func(t *testing.T) {
+		upstream := startTestTLSUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusBadGateway)
+		}))
+		upstreamAddr := strings.TrimPrefix(upstream.URL, "https://")
+
+		e := NewEngine()
+		e.mu.Lock()
+		e.dialFn = dialToAddr(upstreamAddr)
+		e.tlsConfig = &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: true}
+		e.mu.Unlock()
+
+		probe, err := e.ProbeTarget("https://mac.tail123.ts.net:8443")
+		if err != nil {
+			t.Fatalf("ProbeTarget returned unexpected Go error: %v", err)
+		}
+		if probe.Reachable || probe.StatusCode != http.StatusBadGateway {
+			t.Fatalf("probe = %+v, want Reachable=false StatusCode=502", probe)
+		}
+		if probe.Error != errMsgBridgeNotStarted {
+			t.Errorf("probe.Error = %q, want %q", probe.Error, errMsgBridgeNotStarted)
+		}
+	})
 }

@@ -92,6 +92,7 @@ export interface BridgeStatus {
   pid: number;
   startedAt: string | null;
   readOnly: boolean;
+  autoStart: boolean;
   defaultModel: string;
   defaultProjectMode: DefaultProjectMode;
   transport: TransportInfo | null;
@@ -279,6 +280,10 @@ export interface ControlSetReadOnlyRequest {
   readOnly: boolean;
 }
 
+export interface ControlSetAutoStartRequest {
+  autoStart: boolean;
+}
+
 export interface ControlSetDefaultModelRequest {
   defaultModel?: string;
   defaultProjectMode?: DefaultProjectMode;
@@ -295,6 +300,7 @@ export type ControlApiRequest =
   | { action: 'stop'; params?: ControlStopRequest }
   | { action: 'regenerate_qr' }
   | { action: 'set_read_only'; params: ControlSetReadOnlyRequest }
+  | { action: 'set_auto_start'; params: ControlSetAutoStartRequest }
   | { action: 'set_default_model'; params: ControlSetDefaultModelRequest }
   | { action: 'revoke_device'; params: ControlRevokeDeviceRequest };
 

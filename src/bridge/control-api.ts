@@ -18,6 +18,7 @@ import type {
   ControlApiResponse,
   ControlBridgeInfo,
   ControlRevokeDeviceRequest,
+  ControlSetAutoStartRequest,
   ControlSetDefaultModelRequest,
   ControlSetReadOnlyRequest,
   ControlStartRequest,
@@ -41,6 +42,7 @@ export interface BridgeControlHandler {
   stop(params?: ControlStopRequest): Promise<BridgeStatus>;
   regenerateQr(): Promise<BridgeStatus>;
   setReadOnly(readOnly: boolean): Promise<BridgeStatus>;
+  setAutoStart(autoStart: boolean): Promise<BridgeStatus>;
   setDefaultModel(params: ControlSetDefaultModelRequest): Promise<BridgeStatus>;
   revokeDevices(params: ControlRevokeDeviceRequest): Promise<BridgeStatus>;
   listDevices(): DeviceRecord[];
@@ -362,6 +364,31 @@ export class ControlApiServer {
         return;
       }
       const status = await this.handler.setReadOnly(body.readOnly);
+      sendControlJson(res, 200, { ok: true, data: status });
+      return;
+    }
+
+    if (method === 'POST' && pathname === CONTROL_ROUTES.SET_AUTO_START) {
+      let body: Partial<ControlSetAutoStartRequest>;
+      try {
+        body = (await readControlJsonBody(req)) as Partial<ControlSetAutoStartRequest>;
+      } catch (err) {
+        sendControlJson(res, 400, {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+          code: 'BAD_REQUEST',
+        });
+        return;
+      }
+      if (typeof body.autoStart !== 'boolean') {
+        sendControlJson(res, 400, {
+          ok: false,
+          error: 'autoStart boolean is required',
+          code: 'INVALID_ARGUMENT',
+        });
+        return;
+      }
+      const status = await this.handler.setAutoStart(body.autoStart);
       sendControlJson(res, 200, { ok: true, data: status });
       return;
     }

@@ -206,6 +206,7 @@ export interface BridgeControlClient {
   stop(params?: ControlStopRequest): Promise<ControlApiResponse<BridgeStatus>>;
   regenerateQr(): Promise<ControlApiResponse<BridgeStatus>>;
   setReadOnly(readOnly: boolean): Promise<ControlApiResponse<BridgeStatus>>;
+  setAutoStart(autoStart: boolean): Promise<ControlApiResponse<BridgeStatus>>;
   setDefaultModel(params: ControlSetDefaultModelRequest): Promise<ControlApiResponse<BridgeStatus>>;
   revokeDevice(params: ControlRevokeDeviceRequest): Promise<ControlApiResponse<BridgeStatus>>;
   listDevices(): Promise<ControlApiResponse<DeviceRecord[]>>;
@@ -237,6 +238,8 @@ export function createBridgeControlClient(options?: {
     regenerateQr: () => invoke<BridgeStatus>('POST', CONTROL_ROUTES.REGENERATE_QR, {}),
     setReadOnly: (readOnly: boolean) =>
       invoke<BridgeStatus>('POST', CONTROL_ROUTES.SET_READ_ONLY, { readOnly }),
+    setAutoStart: (autoStart: boolean) =>
+      invoke<BridgeStatus>('POST', CONTROL_ROUTES.SET_AUTO_START, { autoStart }),
     setDefaultModel: (params: ControlSetDefaultModelRequest) =>
       invoke<BridgeStatus>('POST', CONTROL_ROUTES.SET_DEFAULT_MODEL, params),
     revokeDevice: (params: ControlRevokeDeviceRequest) =>

@@ -5,7 +5,10 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"html"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -14,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -136,13 +140,21 @@ func StartLoopbackProxy(opts ProxyOptions) (*LoopbackProxy, error) {
 			if opts.Logger != nil {
 				opts.Logger.Printf("proxy error %s %s: %v", r.Method, r.URL.Path, proxyErr)
 			}
-			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			friendlyMsg := classifyUpstreamError(proxyErr)
+			w.Header().Set("X-Agy-Proxy-Error", "UPSTREAM_UNREACHABLE")
 			w.Header().Set("Cache-Control", "no-store")
+			if isHTMLDocumentNavigation(r) {
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = io.WriteString(w, renderProxyErrorHTML(friendlyMsg, targetURL.Host))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.WriteHeader(http.StatusBadGateway)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"ok":    false,
 				"code":  "UPSTREAM_UNREACHABLE",
-				"error": "无法连接到桌面 Antigravity 桥接服务：" + proxyErr.Error(),
+				"error": friendlyMsg,
 			})
 		},
 	}
@@ -375,4 +387,117 @@ func replaceCaseInsensitive(s, old, replacement string) string {
 		start += idx + len(old)
 	}
 	return b.String()
+}
+
+const (
+	errMsgBridgeNotStarted = "桌面 Antigravity 桥接服务未启动，请在电脑端左侧 Plugins → Mobile Connect 点击「启动服务」"
+	errMsgConnectTimeout   = "连接桌面超时，请确认电脑在线、Tailscale 已连接且未休眠"
+	errMsgDNSOrUnreachable = "无法解析或访问桌面 Tailscale 地址，请确认电脑已接入同一 Tailnet 且在线"
+	errMsgTLSFailure       = "与桌面建立 HTTPS 加密连接失败，请确认电脑端 Tailscale HTTPS 证书与服务正常"
+	errMsgConnInterrupted  = "与桌面桥接服务的连接中断，请确认电脑端 Mobile Connect 服务正在运行"
+	errMsgUpstreamGeneric  = "无法连接到桌面 Antigravity 桥接服务，请确认电脑端已打开 Antigravity 并启动 Mobile Connect 服务"
+)
+
+// classifyUpstreamError turns low-level net/tsnet/TLS dial failures into a
+// clear, actionable Chinese diagnosis for end users without dumping raw dial strings.
+func classifyUpstreamError(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return errMsgBridgeNotStarted
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return errMsgConnectTimeout
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return errMsgConnectTimeout
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return errMsgDNSOrUnreachable
+	}
+
+	lower := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(lower, "connection refused"),
+		strings.Contains(lower, "connection was refused"),
+		strings.Contains(lower, "econnrefused"):
+		return errMsgBridgeNotStarted
+	case strings.Contains(lower, "deadline exceeded"),
+		strings.Contains(lower, "i/o timeout"),
+		strings.Contains(lower, "timeout"):
+		return errMsgConnectTimeout
+	case strings.Contains(lower, "no such host"),
+		strings.Contains(lower, "lookup "),
+		strings.Contains(lower, "dns"),
+		strings.Contains(lower, "no route to host"),
+		strings.Contains(lower, "host is unreachable"),
+		strings.Contains(lower, "network is unreachable"):
+		return errMsgDNSOrUnreachable
+	case strings.Contains(lower, "tls:"),
+		strings.Contains(lower, "x509:"),
+		strings.Contains(lower, "certificate"),
+		strings.Contains(lower, "handshake"):
+		return errMsgTLSFailure
+	case errors.Is(err, io.EOF),
+		errors.Is(err, io.ErrUnexpectedEOF),
+		strings.Contains(lower, "connection reset"),
+		strings.Contains(lower, "broken pipe"),
+		strings.Contains(lower, "eof"):
+		return errMsgConnInterrupted
+	default:
+		return errMsgUpstreamGeneric
+	}
+}
+
+func isHTMLDocumentNavigation(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	path := r.URL.Path
+	if path == "/api" || strings.HasPrefix(path, "/api/") {
+		return false
+	}
+	accept := strings.ToLower(r.Header.Get("Accept"))
+	return strings.Contains(accept, "text/html")
+}
+
+func renderProxyErrorHTML(message, targetHost string) string {
+	escapedMsg := html.EscapeString(message)
+	escapedHost := html.EscapeString(targetHost)
+	hostLine := ""
+	if escapedHost != "" {
+		hostLine = `<p class="host">` + escapedHost + `</p>`
+	}
+	return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>无法连接到桌面 Antigravity 服务</title>
+<style>
+:root{color-scheme:light dark;--bg:#f5f7fb;--card:#ffffff;--border:rgba(15,23,42,.1);--text:#0f172a;--muted:#475569;--chip:#edf1f7;--accent:#2563eb;--accent-fg:#ffffff}
+@media(prefers-color-scheme:dark){:root{--bg:#0b0e14;--card:#141923;--border:rgba(148,163,184,.18);--text:#f1f5f9;--muted:#94a3b8;--chip:#1e2636;--accent:#3b82f6;--accent-fg:#ffffff}}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Noto Sans SC",sans-serif}
+.card{width:100%;max-width:420px;background:var(--card);border:1px solid var(--border);border-radius:16px;padding:24px 20px;text-align:center}
+.badge{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;background:var(--chip);color:var(--muted);font-size:12px;font-weight:600;margin-bottom:12px}
+h1{margin:0 0 10px;font-size:18px;line-height:1.35}
+.msg{margin:0 0 14px;font-size:14px;line-height:1.6;color:var(--muted)}
+.host{margin:0 0 18px;padding:6px 10px;border-radius:8px;background:var(--chip);color:var(--text);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;word-break:break-all}
+.btn{width:100%;height:44px;border:0;border-radius:10px;background:var(--accent);color:var(--accent-fg);font-size:14px;font-weight:600;cursor:pointer}
+.btn:active{opacity:.85}
+</style>
+</head>
+<body>
+<main class="card" role="alert">
+<div class="badge">502 · 连接未就绪</div>
+<h1>无法连接到桌面 Antigravity 服务</h1>
+<p class="msg">` + escapedMsg + `</p>` + hostLine + `
+<button class="btn" type="button" onclick="location.reload()">重试连接</button>
+</main>
+</body>
+</html>`
 }

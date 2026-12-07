@@ -30,8 +30,12 @@
     <string name="btn_scan_qr">扫码连接桌面 Antigravity</string>
     <string name="btn_reconnect_last">重连上次桌面</string>
     <string name="btn_reconnect_last_with_host">重连上次桌面 · %1$s</string>
+    <string name="btn_reconnecting_probe">正在检测桌面连接…</string>
     <string name="btn_return_workspace">返回已连接工作台</string>
     <string name="btn_manual_pair">手动输入配对链接</string>
+    <string name="reconnect_error_title">无法连接到桌面服务</string>
+    <string name="reconnect_error_retry">重试连接</string>
+    <string name="reconnect_error_scan">重新扫码</string>
 
     <!-- Utilities -->
     <string name="section_utilities">运维与管理</string>
@@ -71,8 +75,12 @@
     <string name="workspace_action_status">状态页</string>
     <string name="workspace_default_host">桌面工作台</string>
     <string name="workspace_load_error_title">无法载入桌面工作台</string>
-    <string name="workspace_load_error_retry">重新加载</string>
+    <string name="workspace_load_error_retry">重试连接</string>
+    <string name="workspace_load_error_rescan">重新扫码</string>
     <string name="workspace_load_error_back">返回状态页</string>
+    <string name="workspace_error_502_detail">无法连接到桌面 Antigravity 服务\n请确认电脑端 Antigravity 已打开，且 Plugins → Mobile Connect 已启动服务</string>
+    <string name="workspace_error_5xx_timeout_detail">桌面 Antigravity 服务响应超时或暂不可用（HTTP %1$d）\n请确认电脑在线且 Mobile Connect 服务正常运行</string>
+    <string name="workspace_error_5xx_generic_detail">桌面 Antigravity 服务返回异常（HTTP %1$d），请稍后重试或检查桌面端状态</string>
 
     <!-- QR Scanner -->
     <string name="qr_scan_title">扫码连接桌面</string>

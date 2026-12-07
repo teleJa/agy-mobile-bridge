@@ -3,12 +3,14 @@ package internal
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -345,4 +347,136 @@ func TestListenProxyPortCandidatesAndFallback(t *testing.T) {
 			t.Fatalf("got port=%d fixed=%v, want port>0 fixed=false", port, fixed)
 		}
 	})
+}
+
+func TestLoopbackProxyErrorHandlerContentNegotiationAndClassification(t *testing.T) {
+	const (
+		targetHost   = "desktop.tail00000.ts.net:8443"
+		targetOrigin = "https://" + targetHost
+	)
+
+	proxy, err := StartLoopbackProxy(ProxyOptions{
+		TargetOrigin: targetOrigin,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return nil, errors.New("connect tcp 100.64.0.10:8443: connection was refused")
+		},
+		PortCandidates: []int{0},
+	})
+	if err != nil {
+		t.Fatalf("StartLoopbackProxy failed: %v", err)
+	}
+	defer proxy.Close()
+
+	client := testLoopbackClient(proxy.ListenAddr())
+
+	t.Run("HTML document navigation returns sleek HTML 502 page", func(t *testing.T) {
+		req, _ := http.NewRequest(http.MethodGet, proxy.ProxyOrigin()+"/", nil)
+		req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("request failed: %v", err)
+		}
+		defer resp.Body.Close()
+		bodyBytes, _ := io.ReadAll(resp.Body)
+		body := string(bodyBytes)
+
+		if resp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("status = %d, want 502", resp.StatusCode)
+		}
+		if got := resp.Header.Get("X-Agy-Proxy-Error"); got != "UPSTREAM_UNREACHABLE" {
+			t.Errorf("X-Agy-Proxy-Error = %q, want UPSTREAM_UNREACHABLE", got)
+		}
+		if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "text/html") {
+			t.Errorf("Content-Type = %q, want text/html", ct)
+		}
+		if cc := resp.Header.Get("Cache-Control"); cc != "no-store" {
+			t.Errorf("Cache-Control = %q, want no-store", cc)
+		}
+		if !strings.Contains(body, "<!doctype html>") || !strings.Contains(body, "location.reload()") {
+			t.Errorf("HTML body missing expected structure/retry button: %s", body)
+		}
+		if !strings.Contains(body, errMsgBridgeNotStarted) {
+			t.Errorf("HTML body missing actionable Chinese message %q: %s", errMsgBridgeNotStarted, body)
+		}
+		if strings.Contains(body, "connect tcp 100.64.0.10") {
+			t.Errorf("HTML body leaked raw Go dial error: %s", body)
+		}
+	})
+
+	t.Run("API route always returns JSON 502 even if Accept includes text/html", func(t *testing.T) {
+		req, _ := http.NewRequest(http.MethodGet, proxy.ProxyOrigin()+"/api/session/me", nil)
+		req.Header.Set("Accept", "text/html, application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("request failed: %v", err)
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("status = %d, want 502", resp.StatusCode)
+		}
+		if got := resp.Header.Get("X-Agy-Proxy-Error"); got != "UPSTREAM_UNREACHABLE" {
+			t.Errorf("X-Agy-Proxy-Error = %q, want UPSTREAM_UNREACHABLE", got)
+		}
+		if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "application/json") {
+			t.Errorf("Content-Type = %q, want application/json", ct)
+		}
+		var payload struct {
+			OK    bool   `json:"ok"`
+			Code  string `json:"code"`
+			Error string `json:"error"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+			t.Fatalf("decode JSON failed: %v", err)
+		}
+		if payload.OK || payload.Code != "UPSTREAM_UNREACHABLE" || payload.Error != errMsgBridgeNotStarted {
+			t.Errorf("unexpected JSON payload: %+v", payload)
+		}
+	})
+
+	t.Run("non-HTML non-API request returns JSON 502", func(t *testing.T) {
+		req, _ := http.NewRequest(http.MethodGet, proxy.ProxyOrigin()+"/health", nil)
+		req.Header.Set("Accept", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("request failed: %v", err)
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("status = %d, want 502", resp.StatusCode)
+		}
+		if got := resp.Header.Get("X-Agy-Proxy-Error"); got != "UPSTREAM_UNREACHABLE" {
+			t.Errorf("X-Agy-Proxy-Error = %q, want UPSTREAM_UNREACHABLE", got)
+		}
+		if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "application/json") {
+			t.Errorf("Content-Type = %q, want application/json", ct)
+		}
+	})
+}
+
+func TestClassifyUpstreamError(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"syscall ECONNREFUSED", syscall.ECONNREFUSED, errMsgBridgeNotStarted},
+		{"netstack connection was refused", errors.New("connect tcp 100.64.0.10:8443: connection was refused"), errMsgBridgeNotStarted},
+		{"standard connection refused", errors.New("dial tcp 100.64.0.1:8443: connection refused"), errMsgBridgeNotStarted},
+		{"context deadline exceeded", context.DeadlineExceeded, errMsgConnectTimeout},
+		{"io timeout", errors.New("dial tcp 100.64.0.1:8443: i/o timeout"), errMsgConnectTimeout},
+		{"dns error", &net.DNSError{Err: "no such host", Name: "mac.tail.ts.net"}, errMsgDNSOrUnreachable},
+		{"tls error", errors.New("tls: failed to verify certificate: x509: certificate has expired"), errMsgTLSFailure},
+		{"unexpected eof", io.ErrUnexpectedEOF, errMsgConnInterrupted},
+		{"unknown fallback", errors.New("weird internal error"), errMsgUpstreamGeneric},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := classifyUpstreamError(tc.err); got != tc.want {
+				t.Errorf("classifyUpstreamError(%v) = %q, want %q", tc.err, got, tc.want)
+			}
+		})
+	}
 }

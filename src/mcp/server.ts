@@ -84,6 +84,7 @@ function formatStatusText(res: ControlApiResponse<BridgeStatus>): string {
     `${PLUGIN_DISPLAY_NAME} (${PLUGIN_NAME} v${s.version})`,
     `- 状态：${s.state}`,
     `- 只读模式：${s.readOnly ? '开启（仅监控）' : '关闭（可发送指令）'}`,
+    `- 启动自动开启：${s.autoStart ? '开启' : '关闭'}`,
     `- 默认模型：${s.defaultModel}`,
     `- Tailscale：${
       s.tailscaleAvailable
@@ -288,6 +289,24 @@ export function createMobileConnectMcpServer(
     },
     async (args) => {
       const res = await controlClient.setReadOnly(args.readOnly);
+      return buildAppToolResult(res);
+    },
+  );
+
+  registerAppTool(
+    server,
+    MCP_TOOLS.SET_AUTO_START,
+    {
+      title: 'Toggle Auto-Start on Launch',
+      description:
+        'Enable or disable automatically resuming the Tailscale bridge when Antigravity starts.',
+      inputSchema: {
+        autoStart: z.boolean(),
+      },
+      _meta: appOnlyMeta,
+    },
+    async (args) => {
+      const res = await controlClient.setAutoStart(args.autoStart);
       return buildAppToolResult(res);
     },
   );

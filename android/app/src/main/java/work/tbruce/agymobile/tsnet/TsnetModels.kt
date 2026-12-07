@@ -45,7 +45,8 @@ data class ConnectResult(
 data class ProbeResult(
     val reachable: Boolean,
     val statusCode: Int,
-    val latencyMs: Long
+    val latencyMs: Long,
+    val error: String = ""
 )
 
 data class LogsResult(
@@ -137,7 +138,8 @@ object TsnetJsonParser {
                 ProbeResult(
                     reachable = data.optBoolean("reachable", false),
                     statusCode = data.optInt("statusCode", 0),
-                    latencyMs = data.optLong("latencyMs", 0L)
+                    latencyMs = data.optLong("latencyMs", 0L),
+                    error = data.safeString("error")
                 )
             )
         }

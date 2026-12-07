@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { PairExchangeResponse, SessionMeResponse } from '../../shared/types.js';
 import {
+  classifySessionCheckError,
   getFriendlyErrorMessage,
   getSessionMe,
   pairExchange,
@@ -11,14 +12,22 @@ import { IconAlert, IconLogo, IconQr, IconRefresh, IconSmartphone } from './Icon
 
 export type UnpairedNoticeKind = 'revoked' | 'logged_out' | 'expired' | null;
 
+export interface UnreachableDiagnostic {
+  status: number;
+  code: string;
+  message: string;
+}
+
 interface PairScreenProps {
-  mode: 'pair' | 'unpaired';
+  mode: 'pair' | 'unpaired' | 'unreachable';
   pairCode: string | null;
   pairAttemptKey?: number;
   noticeKind: UnpairedNoticeKind;
   noticeMessage?: string | null;
+  unreachableInfo?: UnreachableDiagnostic | null;
   onAuthenticated: (session: PairExchangeResponse | SessionMeResponse, replaceToHome: boolean) => void;
   onRetrySessionCheck: () => void;
+  onSwitchToUnpaired?: () => void;
 }
 
 export function PairScreen({
@@ -27,8 +36,10 @@ export function PairScreen({
   pairAttemptKey = 0,
   noticeKind,
   noticeMessage,
+  unreachableInfo,
   onAuthenticated,
   onRetrySessionCheck,
+  onSwitchToUnpaired,
 }: PairScreenProps) {
   const [status, setStatus] = useState<'exchanging' | 'error' | 'idle'>(
     mode === 'pair' ? 'exchanging' : 'idle',
@@ -59,10 +70,15 @@ export function PairScreen({
             onAuthenticated(existing, true);
           }
           return;
-        } catch {
+        } catch (err) {
           if (!cancelled) {
+            const classified = classifySessionCheckError(err);
             setStatus('error');
-            setErrorText('配对链接缺少有效配对码或已失效，请在桌面端点击「重新生成二维码」后重新扫码。');
+            setErrorText(
+              classified.kind === 'unreachable'
+                ? '无法连接到桌面 Antigravity 服务，请确认电脑端已打开 Antigravity 且 Mobile Connect 已启动服务后重试。'
+                : '配对链接缺少有效配对码或已失效，请在桌面端点击「重新生成二维码」后重新扫码。',
+            );
           }
           return;
         }
@@ -103,10 +119,26 @@ export function PairScreen({
     }
   };
 
+  const formatUnreachableTag = (info?: UnreachableDiagnostic | null): string | null => {
+    if (!info) return null;
+    if (info.code === 'UPSTREAM_UNREACHABLE') {
+      return `HTTP ${info.status || 502} · 桥接服务未响应`;
+    }
+    if (info.status >= 500) {
+      return `HTTP ${info.status} · 桌面服务未响应`;
+    }
+    if (info.code === 'NETWORK_ERROR' || info.status === 0) {
+      return '网络不可达 · 请检查 Tailscale';
+    }
+    return info.code ? `${info.code}` : null;
+  };
+
+  const unreachableTag = mode === 'unreachable' ? formatUnreachableTag(unreachableInfo) : null;
+
   return (
     <div className="app-shell">
       <div className="pair-scroll">
-        <div className="pair-card">
+        <div className="pair-card" data-testid={mode === 'unreachable' ? 'unreachable-card' : 'pair-card'}>
           <div className="pair-brand">
             <div className="pair-brand-icon">
               <IconLogo size={32} />
@@ -117,7 +149,66 @@ export function PairScreen({
             </div>
           </div>
 
-          {status === 'exchanging' ? (
+          {mode === 'unreachable' ? (
+            <>
+              <div className="pair-hero pair-hero-offline" role="alert">
+                <div className="pair-offline-badge">
+                  <IconAlert size={24} />
+                </div>
+                <div className="pair-hero-text">
+                  <div className="pair-hero-title">无法连接到桌面 Antigravity 服务</div>
+                  <div className="pair-hero-desc">
+                    请确认电脑端已打开 Antigravity 且左侧 Plugins → Mobile Connect 已启动服务
+                  </div>
+                  {unreachableTag && (
+                    <div className="pair-diag-pill" data-testid="unreachable-diag-pill">
+                      {unreachableTag}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className="pair-steps">
+                <div className="pair-step-heading">快速排查</div>
+                <ol className="pair-step-list">
+                  <li>
+                    确认电脑端 <strong>Antigravity</strong> 处于运行状态且网络在线。
+                  </li>
+                  <li>
+                    在左侧 <strong>Plugins → Mobile Connect</strong> 中确认服务为<strong>运行中</strong>（建议开启「启动时自动开启服务」）。
+                  </li>
+                  <li>
+                    确认手机与电脑已接入同一 <strong>Tailscale</strong> 网络，随后点击下方重试。
+                  </li>
+                </ol>
+              </div>
+
+              <div className="pair-actions">
+                <button
+                  type="button"
+                  className="btn btn-primary btn-full pair-retry-btn"
+                  onClick={handleRecheck}
+                  disabled={checking}
+                  data-testid="retry-connect-btn"
+                >
+                  <IconRefresh size={16} />
+                  <span>{checking ? '正在重新连接…' : '重试连接'}</span>
+                </button>
+                {onSwitchToUnpaired && (
+                  <button
+                    type="button"
+                    className="btn pair-link-btn btn-full"
+                    onClick={onSwitchToUnpaired}
+                    disabled={checking}
+                    data-testid="switch-to-rescan-btn"
+                  >
+                    <IconQr size={15} />
+                    <span>重新扫码</span>
+                  </button>
+                )}
+              </div>
+            </>
+          ) : status === 'exchanging' ? (
             <div className="pair-loading" role="status" aria-live="polite">
               <div className="spinner" />
               <p className="pair-loading-title">正在连接桌面端 Antigravity…</p>
@@ -179,11 +270,13 @@ export function PairScreen({
               )}
 
               {noticeKind === 'expired' && (
-                <div className="notice-box notice-warn" role="status">
+                <div className="notice-box notice-warn" role="status" data-testid="expired-notice">
                   <IconAlert size={18} className="notice-icon" />
                   <div className="notice-content">
-                    <div className="notice-title">会话已过期</div>
-                    <div className="notice-desc">请回到桌面端扫描新的配对二维码重新连接。</div>
+                    <div className="notice-title">会话已过期或未配对</div>
+                    <div className="notice-desc">
+                      {noticeMessage || '会话已过期或未配对，请在桌面端打开 Mobile Connect 重新扫码。'}
+                    </div>
                   </div>
                 </div>
               )}

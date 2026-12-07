@@ -105,6 +105,39 @@ class TsnetJsonParserTest {
         assertTrue(result.data.reachable)
         assertEquals(200, result.data.statusCode)
         assertEquals(42L, result.data.latencyMs)
+        assertEquals("", result.data.error)
+    }
+
+    @Test
+    fun parseProbeResult_unreachableWithError() {
+        val json = """
+            {
+              "ok": true,
+              "data": {
+                "reachable": false,
+                "statusCode": 0,
+                "latencyMs": 18,
+                "error": "桌面 Antigravity 桥接服务未启动，请在电脑端左侧 Plugins → Mobile Connect 点击「启动服务」"
+              }
+            }
+        """.trimIndent()
+        val result = TsnetJsonParser.parseProbeResult(json) as BridgeResult.Success
+        assertFalse(result.data.reachable)
+        assertEquals(0, result.data.statusCode)
+        assertEquals(18L, result.data.latencyMs)
+        assertEquals(
+            "桌面 Antigravity 桥接服务未启动，请在电脑端左侧 Plugins → Mobile Connect 点击「启动服务」",
+            result.data.error
+        )
+    }
+
+    @Test
+    fun parseProbeResult_nullErrorFallsBackToEmpty() {
+        val json = """{"ok": true, "data": {"reachable": false, "statusCode": 502, "latencyMs": 9, "error": null}}"""
+        val result = TsnetJsonParser.parseProbeResult(json) as BridgeResult.Success
+        assertFalse(result.data.reachable)
+        assertEquals(502, result.data.statusCode)
+        assertEquals("", result.data.error)
     }
 
     @Test

@@ -81,9 +81,10 @@ type ConnectResult struct {
 
 // ProbeResult matches the frozen Kotlin ProbeResult JSON contract.
 type ProbeResult struct {
-	Reachable  bool  `json:"reachable"`
-	StatusCode int   `json:"statusCode"`
-	LatencyMs  int64 `json:"latencyMs"`
+	Reachable  bool   `json:"reachable"`
+	StatusCode int    `json:"statusCode"`
+	LatencyMs  int64  `json:"latencyMs"`
+	Error      string `json:"error,omitempty"`
 }
 
 // LogsResult matches the frozen Kotlin LogsResult JSON contract.
@@ -452,6 +453,7 @@ func (e *Engine) ProbeTarget(targetOrigin string) (ProbeResult, error) {
 	resp, err := client.Do(req)
 	latency := time.Since(started).Milliseconds()
 	if err != nil {
+		friendly := classifyUpstreamError(err)
 		if logger != nil {
 			logger.Printf("probe target=%s failed latency=%dms: %v", parsed.TargetOrigin, latency, err)
 		}
@@ -459,12 +461,22 @@ func (e *Engine) ProbeTarget(targetOrigin string) (ProbeResult, error) {
 			Reachable:  false,
 			StatusCode: 0,
 			LatencyMs:  latency,
+			Error:      friendly,
 		}, nil
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 
 	reachable := resp.StatusCode >= 200 && resp.StatusCode < 300
+	probeErr := ""
+	if !reachable {
+		switch resp.StatusCode {
+		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			probeErr = errMsgBridgeNotStarted
+		default:
+			probeErr = fmt.Sprintf("桌面桥接服务健康检查返回异常状态（HTTP %d），请检查电脑端 Mobile Connect 服务", resp.StatusCode)
+		}
+	}
 	if logger != nil {
 		logger.Printf("probe target=%s status=%d reachable=%t latency=%dms",
 			parsed.TargetOrigin, resp.StatusCode, reachable, latency)
@@ -473,6 +485,7 @@ func (e *Engine) ProbeTarget(targetOrigin string) (ProbeResult, error) {
 		Reachable:  reachable,
 		StatusCode: resp.StatusCode,
 		LatencyMs:  latency,
+		Error:      probeErr,
 	}, nil
 }
 

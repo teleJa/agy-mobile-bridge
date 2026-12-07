@@ -230,12 +230,13 @@ describe('auth: QR pairing, rate limiting, auto-burn, sessions & audit hygiene',
       assert.equal(redeemed.ok, true);
       if (!redeemed.ok) return;
 
-      // Cookie attributes
+      // Cookie attributes (90-day Max-Age matching SESSION_MAX_TTL_MS).
       const httpsCookie = buildSessionCookie(redeemed.sessionToken, true);
       assert.ok(httpsCookie.includes(`${SESSION_COOKIE_NAME}=`));
       assert.ok(httpsCookie.includes('HttpOnly'));
       assert.ok(httpsCookie.includes('SameSite=Strict'));
       assert.ok(httpsCookie.includes('; Secure'));
+      assert.ok(httpsCookie.includes(`Max-Age=${90 * 24 * 60 * 60}`));
 
       const httpCookie = buildSessionCookie(redeemed.sessionToken, false);
       assert.equal(httpCookie.includes('Secure'), false);
@@ -261,13 +262,82 @@ describe('auth: QR pairing, rate limiting, auto-burn, sessions & audit hygiene',
       assert.equal(auth2.verifyCsrfToken(session.device.deviceId, session.csrfToken), true);
       assert.equal(auth2.verifyCsrfToken(session.device.deviceId, 'wrong-csrf'), false);
 
-      // Sliding idle expiry (24h).
+      // Weekend/week-long gap (10 days < 30d idle TTL) stays valid AND triggers sliding renewal (+90d).
+      const initialExpiresMs = Date.parse(session.device.expiresAt);
+      nowMs += 10 * 24 * 60 * 60 * 1000;
+      const slidSession = auth2.authenticateCookieHeader(cookieHdr, {
+        ip: '100.64.0.10',
+        transport: 'tailscale',
+      });
+      assert.ok(slidSession, 'Session must survive 10-day idle gap under 30d idle TTL');
+      assert.equal(slidSession.slidingRenewed, true);
+      assert.equal(Date.parse(slidSession.device.expiresAt), nowMs + SECURITY.SESSION_MAX_TTL_MS);
+      assert.ok(Date.parse(slidSession.device.expiresAt) > initialExpiresMs);
+
+      // Reload from disk after sliding renewal -> extended expiresAt was persisted.
+      const auth3 = new AuthManager({ dataDir: dir, now: () => nowMs });
+      assert.equal(auth3.listDevices().length, 1);
+      assert.equal(auth3.listDevices()[0]?.expiresAt, slidSession.device.expiresAt);
+
+      // Idle expiry after 30 days logs sanitized device_expired event and removes device.
       nowMs += SECURITY.SESSION_IDLE_TTL_MS + 1;
       assert.equal(
-        auth2.authenticateCookieHeader(cookieHdr, { ip: '100.64.0.10', transport: 'tailscale' }),
+        auth3.authenticateCookieHeader(cookieHdr, { ip: '100.64.0.10', transport: 'tailscale' }),
         null,
       );
-      assert.equal(auth2.listDevices().length, 0);
+      assert.equal(auth3.listDevices().length, 0);
+
+      const auditText = readFileSync(join(dir, DATA_FILES.AUDIT_LOG), 'utf8');
+      assert.ok(auditText.includes('"event":"device_expired"'));
+      assert.ok(auditText.includes('"reason":"idle_ttl"'));
+      assert.equal(auditText.includes(redeemed.sessionToken), false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps long-lived WS sessions alive via throttled touchDevice() and audits loadDevices/listDevices expirations', () => {
+    const dir = makeTempDir();
+    try {
+      let nowMs = 1_700_000_000_000;
+      const auth1 = new AuthManager({ dataDir: dir, now: () => nowMs });
+      const qr = auth1.generatePairingQr('https://host.tail.ts.net:8443');
+      const redeemed = auth1.redeemPairingCode({
+        code: extractFragmentCode(qr.pairUrl),
+        deviceName: 'WS Phone',
+        userAgent: 'Android Chrome',
+        ip: '100.64.0.47',
+        transport: 'tailscale',
+      });
+      assert.equal(redeemed.ok, true);
+      if (!redeemed.ok) return;
+
+      const deviceId = redeemed.device.deviceId;
+      const initialLastSeen = redeemed.device.lastSeenAt;
+      const initialExpires = redeemed.device.expiresAt;
+
+      // Advance 60s (< 5m WS_TOUCH_THROTTLE_MS): touchDevice succeeds but does not write redundantly.
+      nowMs += 60_000;
+      assert.equal(auth1.touchDevice(deviceId), true);
+      assert.equal(auth1.listDevices()[0]?.lastSeenAt, initialLastSeen);
+
+      // Advance 2 hours (>= 5m throttle AND >= 1h sliding threshold): touchDevice updates lastSeenAt + expiresAt.
+      nowMs += 2 * 60 * 60 * 1000;
+      assert.equal(auth1.touchDevice(deviceId), true);
+      const afterTouch = auth1.listDevices()[0];
+      assert.ok(afterTouch);
+      assert.equal(afterTouch.lastSeenAt, new Date(nowMs).toISOString());
+      assert.equal(afterTouch.expiresAt, new Date(nowMs + SECURITY.SESSION_MAX_TTL_MS).toISOString());
+      assert.notEqual(afterTouch.expiresAt, initialExpires);
+
+      // Verify loadDevices() prunes after >30d idle and writes device_expired with source=load_devices.
+      nowMs += SECURITY.SESSION_IDLE_TTL_MS + 1000;
+      const authReloaded = new AuthManager({ dataDir: dir, now: () => nowMs });
+      assert.equal(authReloaded.listDevices().length, 0);
+      const auditText = readFileSync(join(dir, DATA_FILES.AUDIT_LOG), 'utf8');
+      assert.ok(auditText.includes('"event":"device_expired"'));
+      assert.ok(auditText.includes('"source":"load_devices"'));
+      assert.equal(auditText.includes(redeemed.sessionToken), false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

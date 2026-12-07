@@ -21,6 +21,7 @@ import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebStorage
 import android.webkit.WebView
@@ -63,6 +64,7 @@ import work.tbruce.agymobile.update.AppUpdater
 import work.tbruce.agymobile.update.UpdateJsonParser
 import work.tbruce.agymobile.update.UpdateUiPhase
 import work.tbruce.agymobile.update.UpdateUiState
+import work.tbruce.agymobile.web.WebNavigationPolicy
 import work.tbruce.agymobile.web.WebOriginPolicy
 
 class MainActivity : AppCompatActivity() {
@@ -73,6 +75,10 @@ class MainActivity : AppCompatActivity() {
     private var allowedProxyOrigin: String? = null
     private var currentLoadedUrl: String? = null
     private var pausedAtElapsedMs: Long = 0L
+    private var mainFrameLoadFailed: Boolean = false
+    private var isProbingReconnect: Boolean = false
+    private var reconnectErrorMessage: String? = null
+    private var latestUiState: UiState? = null
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -145,7 +151,18 @@ class MainActivity : AppCompatActivity() {
         // Restore active workspace if activity was recreated (e.g., DayNight switch)
         val existingSession = TsnetController.activeSession.value
         if (isWorkspaceMode && existingSession != null) {
-            openWorkspaceSession(existingSession, forceReload = true)
+            val safeRestoreUrl = if (existingSession.hasPairCode) {
+                existingSession.proxyUrl
+            } else {
+                WebNavigationPolicy.normalizeSafeReloadUrl(
+                    currentLoadedUrl ?: existingSession.proxyUrl,
+                    existingSession.proxyOrigin
+                ) ?: existingSession.proxyUrl
+            }
+            openWorkspaceSession(
+                existingSession.copy(proxyUrl = safeRestoreUrl),
+                forceReload = true
+            )
         } else {
             showSetupMode()
         }
@@ -324,7 +341,42 @@ class MainActivity : AppCompatActivity() {
                 favicon: android.graphics.Bitmap?
             ) {
                 super.onPageStarted(view, url, favicon)
+                mainFrameLoadFailed = false
                 binding.webErrorOverlay.isVisible = false
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                val origin = allowedProxyOrigin
+                if (WebNavigationPolicy.shouldFlushCookiesForUrl(url, origin)) {
+                    CookieManager.getInstance().flush()
+                    if (!mainFrameLoadFailed) {
+                        val safeUrl = WebNavigationPolicy.normalizeSafeReloadUrl(url, origin)
+                        if (safeUrl != null) {
+                            currentLoadedUrl = safeUrl
+                            TsnetController.normalizeActiveSessionUrl(safeUrl)
+                        }
+                    }
+                }
+            }
+
+            override fun doUpdateVisitedHistory(
+                view: WebView?,
+                url: String?,
+                isReload: Boolean
+            ) {
+                super.doUpdateVisitedHistory(view, url, isReload)
+                val origin = allowedProxyOrigin
+                if (WebNavigationPolicy.shouldFlushCookiesForUrl(url, origin)) {
+                    CookieManager.getInstance().flush()
+                    if (!mainFrameLoadFailed && !WebNavigationPolicy.isPairingUrl(url)) {
+                        val safeUrl = WebNavigationPolicy.normalizeSafeReloadUrl(url, origin)
+                        if (safeUrl != null) {
+                            currentLoadedUrl = safeUrl
+                            TsnetController.normalizeActiveSessionUrl(safeUrl)
+                        }
+                    }
+                }
             }
 
             override fun onReceivedError(
@@ -334,10 +386,33 @@ class MainActivity : AppCompatActivity() {
             ) {
                 super.onReceivedError(view, request, error)
                 if (request?.isForMainFrame == true) {
+                    mainFrameLoadFailed = true
                     val desc = error?.description?.toString().orEmpty()
                     binding.tvWebErrorDetail.text = desc.ifBlank {
                         getString(R.string.status_error_generic)
                     }
+                    binding.webErrorOverlay.isVisible = true
+                }
+            }
+
+            override fun onReceivedHttpError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                errorResponse: WebResourceResponse?
+            ) {
+                super.onReceivedHttpError(view, request, errorResponse)
+                val statusCode = errorResponse?.statusCode ?: 0
+                if (WebNavigationPolicy.isMainFrameServerError(
+                        isForMainFrame = request?.isForMainFrame == true,
+                        statusCode = statusCode
+                    )
+                ) {
+                    mainFrameLoadFailed = true
+                    val proxyErrHeader = errorResponse?.responseHeaders
+                        ?.entries
+                        ?.firstOrNull { it.key.equals("X-Agy-Proxy-Error", ignoreCase = true) }
+                        ?.value
+                    binding.tvWebErrorDetail.text = formatWebServerError(statusCode, proxyErrHeader)
                     binding.webErrorOverlay.isVisible = true
                 }
             }
@@ -374,6 +449,14 @@ class MainActivity : AppCompatActivity() {
 
         binding.btnReconnectLast.setOnClickListener {
             reconnectLastDesktop()
+        }
+
+        binding.btnReconnectErrorRetry.setOnClickListener {
+            reconnectLastDesktop()
+        }
+
+        binding.btnReconnectErrorScan.setOnClickListener {
+            ensureCameraPermissionAndScan()
         }
 
         binding.btnManualPair.setOnClickListener {
@@ -420,13 +503,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnWorkspaceRefresh.setOnClickListener {
-            binding.webErrorOverlay.isVisible = false
-            val targetUrl = currentLoadedUrl
-            if (binding.webView.url.isNullOrBlank() && targetUrl != null) {
-                binding.webView.loadUrl(targetUrl)
-            } else {
-                binding.webView.reload()
-            }
+            reloadWorkspaceFromUserAction(allowPendingPairRetry = mainFrameLoadFailed)
         }
 
         binding.btnWorkspaceScan.setOnClickListener {
@@ -439,13 +516,11 @@ class MainActivity : AppCompatActivity() {
 
         // Mode 2: Error Recovery Overlay
         binding.btnWebRetry.setOnClickListener {
-            binding.webErrorOverlay.isVisible = false
-            val targetUrl = currentLoadedUrl
-            if (targetUrl != null) {
-                binding.webView.loadUrl(targetUrl)
-            } else {
-                binding.webView.reload()
-            }
+            reloadWorkspaceFromUserAction(allowPendingPairRetry = mainFrameLoadFailed)
+        }
+
+        binding.btnWebRescan.setOnClickListener {
+            ensureCameraPermissionAndScan()
         }
 
         binding.btnWebBackToStatus.setOnClickListener {
@@ -498,6 +573,7 @@ class MainActivity : AppCompatActivity() {
                         updateState = updateState
                     )
                 }.collect { ui ->
+                    latestUiState = ui
                     renderUiState(ui)
                     renderUpdateState(ui)
                     maybeTriggerAutoUpdateCheck(ui)
@@ -509,8 +585,9 @@ class MainActivity : AppCompatActivity() {
     private fun renderUiState(ui: UiState) {
         val snap = ui.snapshot
         val empty = getString(R.string.placeholder_empty)
+        val effectivelyBusy = ui.busy || isProbingReconnect
 
-        binding.setupProgress.isVisible = ui.busy || snap.state == EngineState.STARTING
+        binding.setupProgress.isVisible = effectivelyBusy || snap.state == EngineState.STARTING
 
         // Status pill styling
         val (pillLabel, pillBgRes, dotColorRes, pillTextRes) = when (snap.state) {
@@ -589,8 +666,19 @@ class MainActivity : AppCompatActivity() {
         val saved = ui.savedTarget
         binding.btnReconnectLast.isVisible = isRunning && saved != null
         if (saved != null) {
-            binding.btnReconnectLast.text =
+            binding.btnReconnectLast.text = if (isProbingReconnect) {
+                getString(R.string.btn_reconnecting_probe)
+            } else {
                 getString(R.string.btn_reconnect_last_with_host, saved.host)
+            }
+        }
+
+        val showReconnectError = isRunning && !reconnectErrorMessage.isNullOrBlank()
+        binding.cardReconnectError.isVisible = showReconnectError
+        if (showReconnectError) {
+            binding.tvReconnectError.text = reconnectErrorMessage
+            binding.btnReconnectErrorRetry.isEnabled = !effectivelyBusy
+            binding.btnReconnectErrorScan.isEnabled = !effectivelyBusy
         }
 
         // Start / Stop toggle label
@@ -598,10 +686,10 @@ class MainActivity : AppCompatActivity() {
         binding.btnToggleTsnet.setText(
             if (canStart) R.string.btn_start_tsnet else R.string.btn_stop_tsnet
         )
-        binding.btnToggleTsnet.isEnabled = !ui.busy
-        binding.btnScanQr.isEnabled = !ui.busy
-        binding.btnReconnectLast.isEnabled = !ui.busy
-        binding.btnLogoutReset.isEnabled = !ui.busy
+        binding.btnToggleTsnet.isEnabled = !effectivelyBusy
+        binding.btnScanQr.isEnabled = !effectivelyBusy
+        binding.btnReconnectLast.isEnabled = !effectivelyBusy
+        binding.btnLogoutReset.isEnabled = !effectivelyBusy
 
         // Workspace host title
         val hostTitle = ui.activeSession?.targetHost
@@ -874,8 +962,11 @@ class MainActivity : AppCompatActivity() {
             TsnetForegroundService.stop(this@MainActivity)
             allowedProxyOrigin = null
             currentLoadedUrl = null
+            mainFrameLoadFailed = false
+            reconnectErrorMessage = null
             binding.webView.loadUrl("about:blank")
             showSetupMode()
+            latestUiState?.let { renderUiState(it) }
             showSnackbar(getString(R.string.msg_stop_done))
         }
     }
@@ -935,6 +1026,9 @@ class MainActivity : AppCompatActivity() {
             is QrValidationResult.Valid -> Unit
         }
 
+        reconnectErrorMessage = null
+        latestUiState?.let { renderUiState(it) }
+
         lifecycleScope.launch {
             when (val result = TsnetController.connectQr(rawInput)) {
                 is BridgeResult.Success -> {
@@ -959,43 +1053,114 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun reconnectLastDesktop() {
+        if (isProbingReconnect) return
         if (TsnetController.snapshot.value.state != EngineState.RUNNING) {
             showSnackbar(getString(R.string.msg_tsnet_not_running))
             return
         }
+        val saved = TsnetController.lastSavedTarget.value ?: TsnetController.store.getLastTarget()
+        if (saved == null) {
+            showSnackbar(getString(R.string.msg_connect_failed, "暂无上次连接的桌面记录"))
+            return
+        }
+
+        isProbingReconnect = true
+        reconnectErrorMessage = null
+        latestUiState?.let { renderUiState(it) }
 
         lifecycleScope.launch {
-            when (val result = TsnetController.reconnectLastTarget()) {
-                is BridgeResult.Success -> {
-                    val data = result.data
-                    openWorkspaceSession(
-                        ActiveWebSession(
-                            proxyUrl = data.proxyUrl,
-                            proxyOrigin = data.proxyOrigin,
-                            targetOrigin = data.targetOrigin,
-                            targetHost = data.targetHost,
-                            hasPairCode = data.hasPairCode
-                        ),
-                        forceReload = true
-                    )
+            try {
+                when (val probe = TsnetController.probeTarget(saved.origin)) {
+                    is BridgeResult.Success -> {
+                        if (!probe.data.reachable) {
+                            reconnectErrorMessage = probe.data.error.ifBlank {
+                                getString(R.string.workspace_error_502_detail)
+                            }
+                            return@launch
+                        }
+                    }
+
+                    is BridgeResult.Failure -> {
+                        reconnectErrorMessage = probe.error.ifBlank {
+                            getString(R.string.workspace_error_502_detail)
+                        }
+                        return@launch
+                    }
                 }
 
-                is BridgeResult.Failure -> {
-                    showSnackbar(getString(R.string.msg_connect_failed, result.error))
+                when (val result = TsnetController.reconnectLastTarget()) {
+                    is BridgeResult.Success -> {
+                        val data = result.data
+                        openWorkspaceSession(
+                            ActiveWebSession(
+                                proxyUrl = data.proxyUrl,
+                                proxyOrigin = data.proxyOrigin,
+                                targetOrigin = data.targetOrigin,
+                                targetHost = data.targetHost,
+                                hasPairCode = data.hasPairCode
+                            ),
+                            forceReload = true
+                        )
+                    }
+
+                    is BridgeResult.Failure -> {
+                        reconnectErrorMessage = result.error.ifBlank {
+                            getString(R.string.status_error_generic)
+                        }
+                    }
                 }
+            } finally {
+                isProbingReconnect = false
+                latestUiState?.let { renderUiState(it) }
             }
         }
+    }
+
+    private fun reloadWorkspaceFromUserAction(allowPendingPairRetry: Boolean) {
+        TsnetController.notifyNetworkChangedAsync(force = true)
+        binding.webErrorOverlay.isVisible = false
+        mainFrameLoadFailed = false
+
+        val origin = allowedProxyOrigin
+        val targetUrl = if (allowPendingPairRetry && !currentLoadedUrl.isNullOrBlank()) {
+            currentLoadedUrl
+        } else {
+            WebNavigationPolicy.normalizeSafeReloadUrl(
+                url = binding.webView.url ?: currentLoadedUrl,
+                proxyOrigin = origin
+            )
+        }
+
+        if (targetUrl != null) {
+            currentLoadedUrl = targetUrl
+            binding.webView.loadUrl(targetUrl)
+        } else {
+            binding.webView.reload()
+        }
+    }
+
+    private fun formatWebServerError(statusCode: Int, proxyErrorCode: String?): String {
+        if (statusCode == 502 || proxyErrorCode.equals("UPSTREAM_UNREACHABLE", ignoreCase = true)) {
+            return getString(R.string.workspace_error_502_detail)
+        }
+        if (statusCode == 503 || statusCode == 504) {
+            return getString(R.string.workspace_error_5xx_timeout_detail, statusCode)
+        }
+        return getString(R.string.workspace_error_5xx_generic_detail, statusCode)
     }
 
     private fun openWorkspaceSession(session: ActiveWebSession, forceReload: Boolean) {
         isWorkspaceMode = true
         allowedProxyOrigin = session.proxyOrigin
+        reconnectErrorMessage = null
+        mainFrameLoadFailed = false
         binding.tvWorkspaceHost.text = session.targetHost.ifBlank {
             getString(R.string.workspace_default_host)
         }
         binding.viewSetupContainer.isVisible = false
         binding.viewWorkspaceContainer.isVisible = true
         binding.webErrorOverlay.isVisible = false
+        latestUiState?.let { renderUiState(it) }
 
         if (forceReload || currentLoadedUrl != session.proxyUrl) {
             currentLoadedUrl = session.proxyUrl
@@ -1128,7 +1293,10 @@ class MainActivity : AppCompatActivity() {
             binding.webView.loadUrl("about:blank")
             allowedProxyOrigin = null
             currentLoadedUrl = null
+            mainFrameLoadFailed = false
+            reconnectErrorMessage = null
             showSetupMode()
+            latestUiState?.let { renderUiState(it) }
 
             when (result) {
                 is BridgeResult.Success -> showSnackbar(getString(R.string.msg_reset_done))

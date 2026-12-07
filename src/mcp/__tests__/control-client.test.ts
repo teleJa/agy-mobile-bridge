@@ -21,6 +21,7 @@ function makeSampleStatus(overrides: Partial<BridgeStatus> = {}): BridgeStatus {
     pid: process.pid,
     startedAt: '2026-12-03T03:00:00Z',
     readOnly: false,
+    autoStart: false,
     defaultModel: DEFAULT_MODEL_ID,
     defaultProjectMode: DEFAULT_PROJECT_MODE,
     transport: {
@@ -101,6 +102,12 @@ describe('MCP control-client', () => {
         }
         if (req.url === CONTROL_ROUTES.SET_READ_ONLY && req.method === 'POST') {
           currentStatus = { ...currentStatus, readOnly: Boolean(body.readOnly) };
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, data: currentStatus }));
+          return;
+        }
+        if (req.url === CONTROL_ROUTES.SET_AUTO_START && req.method === 'POST') {
+          currentStatus = { ...currentStatus, autoStart: Boolean(body.autoStart) };
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: true, data: currentStatus }));
           return;
@@ -198,6 +205,18 @@ describe('MCP control-client', () => {
     assert.equal(ro.ok, true);
     if (ro.ok) {
       assert.equal(ro.data.readOnly, true);
+    }
+
+    const asOn = await client.setAutoStart(true);
+    assert.equal(asOn.ok, true);
+    if (asOn.ok) {
+      assert.equal(asOn.data.autoStart, true);
+    }
+
+    const asOff = await client.setAutoStart(false);
+    assert.equal(asOff.ok, true);
+    if (asOff.ok) {
+      assert.equal(asOff.data.autoStart, false);
     }
 
     const dm = await client.setDefaultModel({

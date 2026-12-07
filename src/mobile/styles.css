@@ -731,6 +731,60 @@ button:disabled {
   gap: 8px;
 }
 
+.pair-hero-offline {
+  background: var(--warn-soft);
+  border: 1px solid rgba(217, 119, 6, 0.22);
+}
+
+.pair-offline-badge {
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid rgba(217, 119, 6, 0.28);
+  color: var(--warn);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.pair-diag-pill {
+  display: inline-block;
+  margin-top: 8px;
+  padding: 3px 9px;
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-muted);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: top;
+}
+
+.pair-retry-btn {
+  min-height: 44px;
+}
+
+.pair-link-btn {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-muted);
+  font-size: 13px;
+  font-weight: 500;
+  min-height: 40px;
+}
+
+.pair-link-btn:hover:not(:disabled) {
+  background: var(--surface-2);
+  color: var(--text-secondary);
+}
+
 /* ==========================================================================
    Minimal Top Bar (52-54px + safe-area-top)
    ========================================================================== */

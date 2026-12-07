@@ -533,7 +533,13 @@ body {
   min-width: 0;
 }
 
-/* Read-only switch row */
+/* Read-only & auto-start switch rows */
+.mc-switch-divider {
+  width: 100%;
+  height: 1px;
+  background: var(--mc-border-subtle);
+}
+
 .mc-switch-row {
   display: flex;
   align-items: center;

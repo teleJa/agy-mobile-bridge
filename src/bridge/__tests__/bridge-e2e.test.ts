@@ -45,7 +45,11 @@ import type {
   TranscriptUpdateEvent,
 } from '../backends/types.js';
 import { ControlApiServer } from '../control-api.js';
-import { mapBackendError } from '../http-server.js';
+import {
+  mapBackendError,
+  normalizeHostForComparison,
+  normalizeOriginForComparison,
+} from '../http-server.js';
 import { BridgeController } from '../index.js';
 
 interface RawHttpResult {
@@ -690,13 +694,19 @@ describe('bridge end-to-end: Control API + Mobile HTTP/WS security + pairing + l
         defaultProjectMode: 'none',
       });
 
-      // GET /api/session/me reflects updated defaultModel & defaultProjectMode.
+      // GET /api/session/me reflects updated defaultModel & defaultProjectMode AND refreshes Set-Cookie.
       const meAfterSettings = await rawHttp({
         port: localPort,
         path: MOBILE_ROUTES.SESSION_ME,
         headers: { Host: host, Cookie: cookiePair },
       });
       assert.equal(meAfterSettings.status, 200);
+      const refreshedCookieRaw = meAfterSettings.headers['set-cookie'];
+      const refreshedCookie = Array.isArray(refreshedCookieRaw)
+        ? refreshedCookieRaw[0] ?? ''
+        : refreshedCookieRaw ?? '';
+      assert.ok(refreshedCookie.startsWith(`${SESSION_COOKIE_NAME}=`));
+      assert.ok(refreshedCookie.includes(`Max-Age=${90 * 24 * 60 * 60}`));
       const meAfterSettingsJson = JSON.parse(
         meAfterSettings.body,
       ) as MobileApiResponse<SessionMeResponse>;
@@ -704,6 +714,37 @@ describe('bridge end-to-end: Control API + Mobile HTTP/WS security + pairing + l
       if (meAfterSettingsJson.ok) {
         assert.equal(meAfterSettingsJson.data.defaultModel, 'flash');
         assert.equal(meAfterSettingsJson.data.defaultProjectMode, 'none');
+      }
+
+      // Control API SET_AUTO_START validates input and persists boolean toggle.
+      const badAutoStart = await rawHttp({
+        port: controlInfo.port,
+        method: 'POST',
+        path: CONTROL_ROUTES.SET_AUTO_START,
+        headers: {
+          [CONTROL_AUTH_HEADER]: controlInfo.token,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ autoStart: 'yes' }),
+      });
+      assert.equal(badAutoStart.status, 400);
+      assert.equal(JSON.parse(badAutoStart.body).code, 'INVALID_ARGUMENT');
+
+      const setAutoStartTrue = await rawHttp({
+        port: controlInfo.port,
+        method: 'POST',
+        path: CONTROL_ROUTES.SET_AUTO_START,
+        headers: {
+          [CONTROL_AUTH_HEADER]: controlInfo.token,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ autoStart: true }),
+      });
+      assert.equal(setAutoStartTrue.status, 200);
+      const autoStartJson = JSON.parse(setAutoStartTrue.body) as ControlApiResponse<BridgeStatus>;
+      assert.equal(autoStartJson.ok, true);
+      if (autoStartJson.ok) {
+        assert.equal(autoStartJson.data.autoStart, true);
       }
 
       // Control API SET_DEFAULT_MODEL -> updates settings, broadcasts bridge_settings, returns BridgeStatus.
@@ -891,15 +932,22 @@ describe('bridge end-to-end: Control API + Mobile HTTP/WS security + pairing + l
         assert.equal(stopJson.data.pairing, null);
       }
 
-      // Verify audit log recorded events without leaking secrets.
+      // Verify audit log recorded events (including sanitized auth_rejected) without leaking secrets.
       const auditContent = readFileSync(join(dataDir, DATA_FILES.AUDIT_LOG), 'utf8');
       assert.ok(auditContent.includes('bridge_started'));
       assert.ok(auditContent.includes('pair_succeeded'));
       assert.ok(auditContent.includes('bridge_settings_changed'));
+      assert.ok(auditContent.includes('auto_start_changed'));
+      assert.ok(auditContent.includes('auth_rejected'));
+      assert.ok(auditContent.includes('"reason":"invalid_host"'));
+      assert.ok(auditContent.includes('"reason":"invalid_origin"'));
+      assert.ok(auditContent.includes('"reason":"invalid_csrf"'));
+      assert.ok(auditContent.includes('"reason":"unauthorized"'));
       assert.ok(auditContent.includes('device_revoked'));
       assert.ok(auditContent.includes('bridge_stopped'));
       assert.equal(auditContent.includes(pairCode), false);
       assert.equal(auditContent.includes(csrfToken), false);
+      assert.equal(auditContent.includes(cookiePair.split('=')[1] ?? 'NEVER'), false);
     } finally {
       await controller.dispose();
       await controlApi.stop();
@@ -926,5 +974,26 @@ describe('bridge end-to-end: Control API + Mobile HTTP/WS security + pairing + l
       assert.equal(forbidden.status, 403, `Expected 403 for "${msg}"`);
       assert.equal(forbidden.code, 'FORBIDDEN');
     }
+  });
+
+  it('normalizes default :443 / :80 ports on Host & Origin comparisons while blocking injected paths', () => {
+    assert.equal(
+      normalizeHostForComparison('host.tail.ts.net:443', true),
+      normalizeHostForComparison('host.tail.ts.net', true),
+    );
+    assert.equal(
+      normalizeHostForComparison('host.tail.ts.net:8443', true),
+      'host.tail.ts.net:8443',
+    );
+    assert.equal(
+      normalizeOriginForComparison('https://host.tail.ts.net:443'),
+      'https://host.tail.ts.net',
+    );
+    assert.equal(
+      normalizeOriginForComparison('https://host.tail.ts.net:8443'),
+      'https://host.tail.ts.net:8443',
+    );
+    assert.equal(normalizeOriginForComparison('https://host.tail.ts.net:443/evil'), null);
+    assert.equal(normalizeOriginForComparison('null'), null);
   });
 });

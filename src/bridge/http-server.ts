@@ -169,6 +169,47 @@ function extractTailscaleUser(req: IncomingMessage): string | undefined {
   return login && login.length > 0 ? login : undefined;
 }
 
+export function normalizeHostForComparison(hostHeader: string, isHttps: boolean): string {
+  const trimmed = hostHeader.trim().toLowerCase();
+  if (isHttps && trimmed.endsWith(':443')) {
+    return trimmed.slice(0, -4);
+  }
+  if (!isHttps && trimmed.endsWith(':80')) {
+    return trimmed.slice(0, -3);
+  }
+  return trimmed;
+}
+
+export function normalizeOriginForComparison(originHeader: string): string | null {
+  const trimmed = originHeader.trim();
+  if (!/^https?:\/\/[^/\s?#]+$/i.test(trimmed)) {
+    return null;
+  }
+  try {
+    return new URL(trimmed).origin.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function isMatchingTransportHost(hostHeader: string | undefined, transport: TransportInfo): boolean {
+  if (!hostHeader) return false;
+  return (
+    normalizeHostForComparison(hostHeader, transport.isHttps) ===
+    normalizeHostForComparison(transport.host, transport.isHttps)
+  );
+}
+
+function isMatchingTransportOrigin(
+  originHeader: string | undefined,
+  transport: TransportInfo,
+): boolean {
+  if (!originHeader) return false;
+  const normalizedReq = normalizeOriginForComparison(originHeader);
+  const normalizedExpected = normalizeOriginForComparison(transport.origin);
+  return normalizedReq !== null && normalizedExpected !== null && normalizedReq === normalizedExpected;
+}
+
 function buildSecurityHeaders(
   transport: TransportInfo | null,
   noStore: boolean,
@@ -569,8 +610,20 @@ export class MobileHttpServer {
       return;
     }
 
+    const clientIp = extractClientIp(req);
+    const tailscaleUser = extractTailscaleUser(req);
+
     const hostHeader = getSingleHeader(req, 'host');
-    if (!hostHeader || hostHeader.toLowerCase() !== transport.host.toLowerCase()) {
+    if (!isMatchingTransportHost(hostHeader, transport)) {
+      this.auth.audit.log('auth_rejected', {
+        status: 421,
+        reason: 'invalid_host',
+        method: 'WS_UPGRADE',
+        path: (req.url ?? '/').split('?')[0] ?? '/',
+        ip: clientIp,
+        transport: transport.mode,
+        tailscaleUser,
+      });
       rejectUpgrade(socket, 421, 'Misdirected Request');
       return;
     }
@@ -589,14 +642,23 @@ export class MobileHttpServer {
     }
 
     const originHeader = getSingleHeader(req, 'origin');
-    if (!originHeader || originHeader !== transport.origin) {
+    if (!isMatchingTransportOrigin(originHeader, transport)) {
+      this.auth.audit.log('auth_rejected', {
+        status: 403,
+        reason: 'invalid_origin',
+        method: 'WS_UPGRADE',
+        path: pathname,
+        ip: clientIp,
+        transport: transport.mode,
+        tailscaleUser,
+        hasOrigin: Boolean(originHeader),
+      });
       rejectUpgrade(socket, 403, 'Forbidden');
       return;
     }
 
-    const clientIp = extractClientIp(req);
-    const tailscaleUser = extractTailscaleUser(req);
-    const session = this.auth.authenticateCookieHeader(getSingleHeader(req, 'cookie'), {
+    const cookieHeader = getSingleHeader(req, 'cookie');
+    const session = this.auth.authenticateCookieHeader(cookieHeader, {
       ip: clientIp,
       transport: transport.mode,
       tailscaleUser,
@@ -604,6 +666,16 @@ export class MobileHttpServer {
     });
 
     if (!session) {
+      this.auth.audit.log('auth_rejected', {
+        status: 401,
+        reason: 'unauthorized',
+        method: 'WS_UPGRADE',
+        path: pathname,
+        ip: clientIp,
+        transport: transport.mode,
+        tailscaleUser,
+        hasCookie: Boolean(cookieHeader),
+      });
       rejectUpgrade(socket, 401, 'Unauthorized');
       return;
     }
@@ -641,10 +713,12 @@ export class MobileHttpServer {
 
       ws.on('pong', () => {
         client.isAlive = true;
+        this.auth.touchDevice(client.deviceId);
       });
 
       ws.on('message', (data) => {
         client.isAlive = true;
+        this.auth.touchDevice(client.deviceId);
         this.handleWsMessage(client, data);
       });
 
@@ -817,9 +891,23 @@ export class MobileHttpServer {
       return;
     }
 
-    // 1. Strict Host allowlist (blocks DNS rebinding on every route).
+    const method = (req.method ?? 'GET').toUpperCase();
+    const rawPathOnly = (req.url ?? '/').split('?')[0] ?? '/';
+    const clientIp = extractClientIp(req);
+    const tailscaleUser = extractTailscaleUser(req);
+
+    // 1. Strict Host allowlist (blocks DNS rebinding on every route; normalizes :443 on HTTPS).
     const hostHeader = getSingleHeader(req, 'host');
-    if (!hostHeader || hostHeader.toLowerCase() !== transport.host.toLowerCase()) {
+    if (!isMatchingTransportHost(hostHeader, transport)) {
+      this.auth.audit.log('auth_rejected', {
+        status: 421,
+        reason: 'invalid_host',
+        method,
+        path: rawPathOnly,
+        ip: clientIp,
+        transport: transport.mode,
+        tailscaleUser,
+      });
       sendJson(
         res,
         421,
@@ -829,7 +917,6 @@ export class MobileHttpServer {
       return;
     }
 
-    const method = (req.method ?? 'GET').toUpperCase();
     if (method === 'OPTIONS') {
       res.writeHead(405, {
         ...buildSecurityHeaders(transport, true),
@@ -839,10 +926,20 @@ export class MobileHttpServer {
       return;
     }
 
-    // 2. Strict Origin exact-match on all mutating HTTP methods (blocks CSRF).
+    // 2. Strict Origin exact-match on all mutating HTTP methods (blocks CSRF; normalizes :443).
     if (MUTATING_METHODS.has(method)) {
       const originHeader = getSingleHeader(req, 'origin');
-      if (!originHeader || originHeader !== transport.origin) {
+      if (!isMatchingTransportOrigin(originHeader, transport)) {
+        this.auth.audit.log('auth_rejected', {
+          status: 403,
+          reason: 'invalid_origin',
+          method,
+          path: rawPathOnly,
+          ip: clientIp,
+          transport: transport.mode,
+          tailscaleUser,
+          hasOrigin: Boolean(originHeader),
+        });
         sendJson(
           res,
           403,
@@ -974,6 +1071,16 @@ export class MobileHttpServer {
     const isLoopbackMode = transport.mode === 'loopback';
 
     if (!session && !isVerifiedTailscalePeer && !isLoopbackMode) {
+      this.auth.audit.log('auth_rejected', {
+        status: 401,
+        reason: 'unauthorized',
+        method,
+        path: pathname,
+        ip: clientIp,
+        transport: transport.mode,
+        tailscaleUser,
+        hasCookie: Boolean(getSingleHeader(req, 'cookie')),
+      });
       if (method === 'HEAD') {
         res.writeHead(401, {
           ...buildSecurityHeaders(transport, true),
@@ -1147,16 +1254,30 @@ export class MobileHttpServer {
     url: URL,
     transport: TransportInfo,
   ): Promise<void> {
+    const pathname = url.pathname;
     const clientIp = extractClientIp(req);
     const tailscaleUser = extractTailscaleUser(req);
-    const session = this.auth.authenticateCookieHeader(getSingleHeader(req, 'cookie'), {
+    const cookieHeader = getSingleHeader(req, 'cookie');
+    const isSessionMe = method === 'GET' && pathname === MOBILE_ROUTES.SESSION_ME;
+    const session = this.auth.authenticateCookieHeader(cookieHeader, {
       ip: clientIp,
       transport: transport.mode,
       tailscaleUser,
       connectedCounts: this.getConnectedDeviceCounts(),
+      forceSlideExpiry: isSessionMe,
     });
 
     if (!session) {
+      this.auth.audit.log('auth_rejected', {
+        status: 401,
+        reason: 'unauthorized',
+        method,
+        path: pathname,
+        ip: clientIp,
+        transport: transport.mode,
+        tailscaleUser,
+        hasCookie: Boolean(cookieHeader),
+      });
       sendJson(
         res,
         401,
@@ -1169,6 +1290,16 @@ export class MobileHttpServer {
     if (MUTATING_METHODS.has(method)) {
       const providedCsrf = getSingleHeader(req, CSRF_HEADER_NAME);
       if (!this.auth.verifyCsrfToken(session.device.deviceId, providedCsrf)) {
+        this.auth.audit.log('auth_rejected', {
+          status: 403,
+          reason: 'invalid_csrf',
+          method,
+          path: pathname,
+          deviceId: session.device.deviceId,
+          ip: clientIp,
+          transport: transport.mode,
+          tailscaleUser,
+        });
         sendJson(
           res,
           403,
@@ -1179,9 +1310,7 @@ export class MobileHttpServer {
       }
     }
 
-    const pathname = url.pathname;
-
-    if (method === 'GET' && pathname === MOBILE_ROUTES.SESSION_ME) {
+    if (isSessionMe) {
       const data: SessionMeResponse = {
         device: session.device,
         csrfToken: session.csrfToken,
@@ -1191,7 +1320,9 @@ export class MobileHttpServer {
         transport: transport.mode,
         capabilities: this.backend.capabilities,
       };
-      sendJson(res, 200, { ok: true, data }, transport);
+      sendJson(res, 200, { ok: true, data }, transport, {
+        'Set-Cookie': buildSessionCookie(session.sessionToken, transport.isHttps),
+      });
       return;
     }
 

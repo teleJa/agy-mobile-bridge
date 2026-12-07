@@ -127,6 +127,71 @@ async function requestJson<T>(
   return payload.data;
 }
 
+export type SessionCheckErrorClassification =
+  | {
+      kind: 'unpaired';
+      noticeKind: 'revoked' | 'expired';
+      message: string;
+    }
+  | {
+      kind: 'unreachable';
+      status: number;
+      code: string;
+      message: string;
+    };
+
+/**
+ * Distinguishes genuine auth failures (401 / UNAUTHORIZED / REVOKED) from
+ * transport or upstream bridge unavailability (5xx / 502 UPSTREAM_UNREACHABLE /
+ * network errors) so Mobile PWA never falsely tells users they are unpaired
+ * when the desktop bridge is simply stopped or unreachable.
+ */
+export function classifySessionCheckError(err: unknown): SessionCheckErrorClassification {
+  if (err instanceof ApiError) {
+    if (err.code === 'REVOKED') {
+      return {
+        kind: 'unpaired',
+        noticeKind: 'revoked',
+        message: '该设备已在桌面端被撤销访问权限。',
+      };
+    }
+    if (err.status === 401 || err.code === 'UNAUTHORIZED') {
+      return {
+        kind: 'unpaired',
+        noticeKind: 'expired',
+        message: '会话已过期或未配对，请在桌面端打开 Mobile Connect 重新扫码。',
+      };
+    }
+    if (
+      err.status >= 500 ||
+      err.status === 0 ||
+      err.code === 'UPSTREAM_UNREACHABLE' ||
+      err.code === 'NETWORK_ERROR' ||
+      err.code === 'NOT_READY'
+    ) {
+      return {
+        kind: 'unreachable',
+        status: err.status,
+        code: err.code ?? (err.status >= 500 ? `HTTP_${err.status}` : 'NETWORK_ERROR'),
+        message: err.message,
+      };
+    }
+    return {
+      kind: 'unreachable',
+      status: err.status,
+      code: err.code ?? `HTTP_${err.status}`,
+      message: err.message,
+    };
+  }
+
+  return {
+    kind: 'unreachable',
+    status: 0,
+    code: 'NETWORK_ERROR',
+    message: err instanceof Error ? err.message : '无法连接到桌面 Antigravity 服务',
+  };
+}
+
 export function getFriendlyErrorMessage(err: unknown): string {
   if (err instanceof ApiError) {
     if (err.status === 429 || err.code === 'RATE_LIMITED') {

@@ -7,9 +7,12 @@ import {
   DATA_FILES,
   DEFAULT_MODEL_ID,
   DEFAULT_PROJECT_MODE,
+  ENV_ALLOW_LOOPBACK,
 } from '../../shared/protocol.js';
+import type { TransportInfo } from '../../shared/types.js';
 import type { SessionBackend } from '../backends/types.js';
 import { BridgeController } from '../index.js';
+import type { TransportProvider } from '../transport.js';
 import {
   MAX_MODEL_ID_LENGTH,
   parseSettingsUpdate,
@@ -152,6 +155,7 @@ describe('bridge settings validation & persistence', () => {
 
       const migratedStatus = await controller1.getStatus();
       assert.equal(migratedStatus.readOnly, true);
+      assert.equal(migratedStatus.autoStart, false);
       assert.equal(migratedStatus.defaultModel, DEFAULT_MODEL_ID);
       assert.equal(migratedStatus.defaultProjectMode, DEFAULT_PROJECT_MODE);
 
@@ -161,6 +165,7 @@ describe('bridge settings validation & persistence', () => {
         defaultProjectMode: 'none',
       });
       assert.equal(updated.readOnly, true);
+      assert.equal(updated.autoStart, false);
       assert.equal(updated.defaultModel, 'gemini-4-neon-xhigh');
       assert.equal(updated.defaultProjectMode, 'none');
 
@@ -170,6 +175,7 @@ describe('bridge settings validation & persistence', () => {
       assert.deepEqual(saved, {
         version: 1,
         readOnly: true,
+        autoStart: false,
         defaultModel: 'gemini-4-neon-xhigh',
         defaultProjectMode: 'none',
       });
@@ -231,9 +237,181 @@ describe('bridge settings validation & persistence', () => {
       });
       const s2 = await controller2.getStatus();
       assert.equal(s2.readOnly, false);
+      assert.equal(s2.autoStart, false);
       assert.equal(s2.defaultModel, DEFAULT_MODEL_ID);
       assert.equal(s2.defaultProjectMode, DEFAULT_PROJECT_MODE);
       await controller2.dispose();
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('persists autoStart on tailscale start, resumes on boot(), preserves on dispose(), clears on stop(), and honors explicit opt-out', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'agy-autostart-test-'));
+    const makeFakeTailscaleTransport = (): TransportProvider => {
+      let info: TransportInfo | null = null;
+      return {
+        mode: 'tailscale',
+        async start(localPort: number): Promise<TransportInfo> {
+          info = {
+            mode: 'tailscale',
+            origin: 'https://test-mac.tail.ts.net:8443',
+            wsUrl: 'wss://test-mac.tail.ts.net:8443/ws',
+            host: 'test-mac.tail.ts.net:8443',
+            localPort,
+            httpsPort: 8443,
+            isHttps: true,
+            tailscaleNode: 'test-mac',
+            tailscaleIp: '100.64.0.10',
+          };
+          return info;
+        },
+        async stop(): Promise<void> {
+          info = null;
+        },
+        getInfo(): TransportInfo | null {
+          return info;
+        },
+      };
+    };
+
+    const availableTailscale = async () => ({
+      available: true,
+      binaryPath: '/Applications/Tailscale.app/Contents/MacOS/Tailscale',
+      dnsName: 'test-mac.tail.ts.net',
+      nodeName: 'test-mac',
+      tailscaleIp: '100.64.0.10',
+      certDomains: ['test-mac.tail.ts.net'],
+      error: null,
+    });
+
+    try {
+      // 1. Fresh install starts with autoStart=false; boot() stays stopped.
+      const c1 = new BridgeController({
+        dataDir,
+        backend: createMinimalBackend(),
+        env: { ...process.env, [ENV_ALLOW_LOOPBACK]: '1' },
+        detectTailscaleFn: availableTailscale,
+        createTransportFn: (mode) =>
+          mode === 'tailscale'
+            ? makeFakeTailscaleTransport()
+            : (() => {
+                let info: TransportInfo | null = null;
+                return {
+                  mode: 'loopback',
+                  async start(localPort: number) {
+                    info = {
+                      mode: 'loopback',
+                      origin: `http://127.0.0.1:${localPort}`,
+                      wsUrl: `ws://127.0.0.1:${localPort}/ws`,
+                      host: `127.0.0.1:${localPort}`,
+                      localPort,
+                      isHttps: false,
+                    };
+                    return info;
+                  },
+                  async stop() {
+                    info = null;
+                  },
+                  getInfo() {
+                    return info;
+                  },
+                };
+              })(),
+      });
+      assert.equal(await c1.boot(), false);
+      assert.equal((await c1.getStatus()).autoStart, false);
+      assert.equal((await c1.getStatus()).state, 'stopped');
+
+      // 2. Starting in loopback mode must NOT enable autoStart.
+      const loopStatus = await c1.start({ mode: 'loopback' });
+      assert.equal(loopStatus.state, 'running');
+      assert.equal(loopStatus.autoStart, false);
+
+      // 3. Starting in tailscale mode automatically persists autoStart=true.
+      const tsStatus = await c1.start({ mode: 'tailscale' });
+      assert.equal(tsStatus.state, 'running');
+      assert.equal(tsStatus.autoStart, true);
+
+      // 4. Graceful dispose() (IDE quit / SIGINT) must preserve autoStart=true on disk.
+      await c1.dispose();
+      const savedAfterDispose = JSON.parse(
+        readFileSync(join(dataDir, DATA_FILES.SETTINGS), 'utf8'),
+      ) as Record<string, unknown>;
+      assert.equal(savedAfterDispose.autoStart, true);
+
+      // 5. Next sidecar boot automatically resumes Tailscale bridge.
+      const c2 = new BridgeController({
+        dataDir,
+        backend: createMinimalBackend(),
+        detectTailscaleFn: availableTailscale,
+        createTransportFn: () => makeFakeTailscaleTransport(),
+      });
+      assert.equal(c2.isAutoStartEnabled(), true);
+      assert.equal(await c2.boot(), true);
+      const resumed = await c2.getStatus();
+      assert.equal(resumed.state, 'running');
+      assert.equal(resumed.autoStart, true);
+      assert.equal(resumed.transport?.mode, 'tailscale');
+
+      // 6. Explicit user setAutoStart(false) opts out; even subsequent tailscale start respects opt-out.
+      const optedOut = await c2.setAutoStart(false);
+      assert.equal(optedOut.autoStart, false);
+      await c2.dispose();
+
+      const c3 = new BridgeController({
+        dataDir,
+        backend: createMinimalBackend(),
+        detectTailscaleFn: availableTailscale,
+        createTransportFn: () => makeFakeTailscaleTransport(),
+      });
+      assert.equal(await c3.boot(), false);
+      const startedWhileOptedOut = await c3.start({ mode: 'tailscale' });
+      assert.equal(startedWhileOptedOut.autoStart, false);
+
+      // Explicitly re-enabling autoStart turns it back on.
+      const reEnabled = await c3.setAutoStart(true);
+      assert.equal(reEnabled.autoStart, true);
+
+      // 7. Explicit user stop() clears autoStart=false so bridge stays stopped across restarts.
+      const stoppedByUser = await c3.stop();
+      assert.equal(stoppedByUser.state, 'stopped');
+      assert.equal(stoppedByUser.autoStart, false);
+      await c3.dispose();
+
+      const c4 = new BridgeController({
+        dataDir,
+        backend: createMinimalBackend(),
+        detectTailscaleFn: availableTailscale,
+        createTransportFn: () => makeFakeTailscaleTransport(),
+      });
+      assert.equal(await c4.boot(), false);
+      assert.equal((await c4.getStatus()).state, 'stopped');
+
+      // 8. Non-fatal boot() failure when Tailscale is offline: records lastError, keeps autoStart=true.
+      await c4.setAutoStart(true);
+      await c4.dispose();
+      const c5 = new BridgeController({
+        dataDir,
+        backend: createMinimalBackend(),
+        detectTailscaleFn: mockDetectTailscale,
+        createTransportFn: () => ({
+          mode: 'tailscale',
+          async start() {
+            throw new Error('Tailscale is not connected');
+          },
+          async stop() {},
+          getInfo() {
+            return null;
+          },
+        }),
+      });
+      assert.equal(await c5.boot(), false);
+      const errStatus = await c5.getStatus();
+      assert.equal(errStatus.state, 'error');
+      assert.equal(errStatus.autoStart, true);
+      assert.ok(errStatus.lastError && errStatus.lastError.includes('Tailscale'));
+      await c5.dispose();
     } finally {
       rmSync(dataDir, { recursive: true, force: true });
     }

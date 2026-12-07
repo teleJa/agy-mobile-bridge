@@ -348,6 +348,47 @@ class TsnetControllerEngineTest {
         controller.shutdownForTests()
     }
 
+    @Test
+    fun normalizeActiveSessionUrl_clearsOneTimePairCodeAndProbeSurfacesError() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val bridge = FakeTsnetBridge().apply {
+            probeResponse = """
+                {
+                  "ok": true,
+                  "data": {
+                    "reachable": false,
+                    "statusCode": 0,
+                    "latencyMs": 25,
+                    "error": "桌面 Antigravity 桥接服务未启动"
+                  }
+                }
+            """.trimIndent()
+        }
+        val controller = TsnetControllerEngine(
+            bridge = bridge,
+            store = FakeTargetStore(),
+            filesDirProvider = { "/tmp/files" },
+            ioDispatcher = dispatcher
+        )
+
+        val probeRes = controller.probeTarget("https://my-desktop.tail00000.ts.net:8443")
+        assertTrue(probeRes is BridgeResult.Success)
+        val probe = (probeRes as BridgeResult.Success).data
+        assertFalse(probe.reachable)
+        assertEquals("桌面 Antigravity 桥接服务未启动", probe.error)
+
+        controller.connectQr("https://my-desktop.tail00000.ts.net:8443/pair#c=PairCode_99")
+        assertTrue(controller.activeSession.value?.hasPairCode == true)
+
+        controller.normalizeActiveSessionUrl("http://agy-0123456789abcdef.localhost:19423/")
+        val normalized = controller.activeSession.value
+        assertNotNull(normalized)
+        assertEquals("http://agy-0123456789abcdef.localhost:19423/", normalized?.proxyUrl)
+        assertFalse(normalized?.hasPairCode == true)
+
+        controller.shutdownForTests()
+    }
+
     companion object {
         private fun snapshotJson(
             state: String,

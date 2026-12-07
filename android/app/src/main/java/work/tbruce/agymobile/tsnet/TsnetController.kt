@@ -249,6 +249,16 @@ class TsnetControllerEngine(
         _activeSession.value = null
     }
 
+    fun normalizeActiveSessionUrl(safeUrl: String) {
+        val current = _activeSession.value ?: return
+        if (current.proxyUrl != safeUrl || current.hasPairCode) {
+            _activeSession.value = current.copy(
+                proxyUrl = safeUrl,
+                hasPairCode = false
+            )
+        }
+    }
+
     fun shutdownForTests() {
         generation.incrementAndGet()
         cancelPollingLocked()
@@ -381,6 +391,12 @@ object TsnetController {
     fun notifyNetworkChangedAsync(force: Boolean = false) {
         if (initialized) {
             engine.notifyNetworkChangedAsync(force)
+        }
+    }
+
+    fun normalizeActiveSessionUrl(safeUrl: String) {
+        if (initialized) {
+            engine.normalizeActiveSessionUrl(safeUrl)
         }
     }
 

@@ -210,6 +210,10 @@ export type RedeemPairingResult =
 export interface AuthenticatedSession {
   device: DeviceRecord;
   csrfToken: string;
+  /** Raw cookie token returned strictly in memory for Set-Cookie sliding refresh; NEVER serialize or log. */
+  sessionToken: string;
+  /** True when sliding renewal extended expiresAt during this authentication. */
+  slidingRenewed: boolean;
 }
 
 export interface AuthManagerOptions {
@@ -283,6 +287,7 @@ export class AuthManager {
   private readonly devices = new Map<string, PersistedDevice>();
   private readonly csrfTokens = new Map<string, string>();
   private readonly lastPersistByDevice = new Map<string, number>();
+  private readonly lastWsTouchByDevice = new Map<string, number>();
 
   constructor(options: AuthManagerOptions) {
     ensurePrivateDir(options.dataDir);
@@ -314,8 +319,17 @@ export class AuthManager {
           pruned = true;
           continue;
         }
-        if (this.isDeviceExpired(dev, nowMs)) {
+        const expiryReason = this.getDeviceExpiryReason(dev, nowMs);
+        if (expiryReason) {
           pruned = true;
+          this.audit.log('device_expired', {
+            deviceId: dev.deviceId,
+            deviceName: dev.name,
+            reason: expiryReason,
+            source: 'load_devices',
+            lastSeenAt: dev.lastSeenAt,
+            expiresAt: dev.expiresAt,
+          });
           continue;
         }
         this.devices.set(dev.deviceId, dev);
@@ -337,16 +351,19 @@ export class AuthManager {
     atomicWritePrivateFile(this.devicesPath, JSON.stringify(payload, null, 2));
   }
 
-  private isDeviceExpired(dev: PersistedDevice, nowMs: number): boolean {
+  private getDeviceExpiryReason(
+    dev: PersistedDevice,
+    nowMs: number,
+  ): 'max_ttl' | 'idle_ttl' | null {
     const expiresAtMs = Date.parse(dev.expiresAt);
     const lastSeenMs = Date.parse(dev.lastSeenAt);
     if (!Number.isFinite(expiresAtMs) || nowMs >= expiresAtMs) {
-      return true;
+      return 'max_ttl';
     }
     if (!Number.isFinite(lastSeenMs) || nowMs - lastSeenMs >= SECURITY.SESSION_IDLE_TTL_MS) {
-      return true;
+      return 'idle_ttl';
     }
-    return false;
+    return null;
   }
 
   private toDeviceRecord(
@@ -560,6 +577,8 @@ export class AuthManager {
       transport: TransportMode;
       tailscaleUser?: string;
       connectedCounts?: Map<string, number>;
+      /** Force sliding expiresAt renewal (used on GET /api/session/me). */
+      forceSlideExpiry?: boolean;
     },
   ): AuthenticatedSession | null {
     const cookies = parseCookieHeader(cookieHeader);
@@ -586,15 +605,26 @@ export class AuthManager {
     }
 
     const nowMs = this.now();
-    if (this.isDeviceExpired(matched, nowMs)) {
+    const expiryReason = this.getDeviceExpiryReason(matched, nowMs);
+    if (expiryReason) {
       this.devices.delete(matched.deviceId);
       this.csrfTokens.delete(matched.deviceId);
       this.lastPersistByDevice.delete(matched.deviceId);
+      this.lastWsTouchByDevice.delete(matched.deviceId);
       this.saveDevices();
-      this.audit.log('session_expired', { deviceId: matched.deviceId });
+      this.audit.log('device_expired', {
+        deviceId: matched.deviceId,
+        deviceName: matched.name,
+        reason: expiryReason,
+        source: 'authenticate',
+        lastSeenAt: matched.lastSeenAt,
+        expiresAt: matched.expiresAt,
+      });
       return null;
     }
 
+    const prevLastSeenMs = Date.parse(matched.lastSeenAt);
+    const prevExpiresAtMs = Date.parse(matched.expiresAt);
     const ipChanged = matched.lastIp !== meta.ip;
     const tsUserChanged = Boolean(meta.tailscaleUser && matched.tailscaleUser !== meta.tailscaleUser);
     matched.lastSeenAt = new Date(nowMs).toISOString();
@@ -603,8 +633,22 @@ export class AuthManager {
       matched.tailscaleUser = meta.tailscaleUser;
     }
 
+    const isStaleLastSeen =
+      !Number.isFinite(prevLastSeenMs) ||
+      nowMs - prevLastSeenMs >= SECURITY.SESSION_SLIDING_RENEW_THRESHOLD_MS;
+    let slidingRenewed = false;
+    let persistForExpiry = false;
+    if (meta.forceSlideExpiry || isStaleLastSeen) {
+      const nextExpiresAtMs = nowMs + SECURITY.SESSION_MAX_TTL_MS;
+      matched.expiresAt = new Date(nextExpiresAtMs).toISOString();
+      slidingRenewed = true;
+      if (!Number.isFinite(prevExpiresAtMs) || nextExpiresAtMs - prevExpiresAtMs >= 60_000) {
+        persistForExpiry = true;
+      }
+    }
+
     const lastPersisted = this.lastPersistByDevice.get(matched.deviceId) ?? 0;
-    if (ipChanged || tsUserChanged || nowMs - lastPersisted >= 60_000) {
+    if (ipChanged || tsUserChanged || persistForExpiry || nowMs - lastPersisted >= 60_000) {
       this.lastPersistByDevice.set(matched.deviceId, nowMs);
       this.saveDevices();
     }
@@ -618,7 +662,59 @@ export class AuthManager {
     return {
       device: this.toDeviceRecord(matched, meta.connectedCounts),
       csrfToken,
+      sessionToken: rawToken,
+      slidingRenewed,
     };
+  }
+
+  /**
+   * Throttled activity touch for long-lived WebSocket connections (pong / messages)
+   * so active WS clients never idle-expire without HTTP traffic.
+   */
+  touchDevice(deviceId: string): boolean {
+    const dev = this.devices.get(deviceId);
+    if (!dev) {
+      return false;
+    }
+    const nowMs = this.now();
+    const expiryReason = this.getDeviceExpiryReason(dev, nowMs);
+    if (expiryReason) {
+      this.devices.delete(deviceId);
+      this.csrfTokens.delete(deviceId);
+      this.lastPersistByDevice.delete(deviceId);
+      this.lastWsTouchByDevice.delete(deviceId);
+      this.saveDevices();
+      this.audit.log('device_expired', {
+        deviceId: dev.deviceId,
+        deviceName: dev.name,
+        reason: expiryReason,
+        source: 'ws_touch',
+        lastSeenAt: dev.lastSeenAt,
+        expiresAt: dev.expiresAt,
+      });
+      return false;
+    }
+
+    const prevLastSeenMs = Date.parse(dev.lastSeenAt);
+    const lastActivityMs = Math.max(
+      this.lastWsTouchByDevice.get(deviceId) ?? 0,
+      Number.isFinite(prevLastSeenMs) ? prevLastSeenMs : 0,
+    );
+    if (nowMs - lastActivityMs < SECURITY.WS_TOUCH_THROTTLE_MS) {
+      return true;
+    }
+
+    dev.lastSeenAt = new Date(nowMs).toISOString();
+    if (
+      !Number.isFinite(prevLastSeenMs) ||
+      nowMs - prevLastSeenMs >= SECURITY.SESSION_SLIDING_RENEW_THRESHOLD_MS
+    ) {
+      dev.expiresAt = new Date(nowMs + SECURITY.SESSION_MAX_TTL_MS).toISOString();
+    }
+    this.lastWsTouchByDevice.set(deviceId, nowMs);
+    this.lastPersistByDevice.set(deviceId, nowMs);
+    this.saveDevices();
+    return true;
   }
 
   verifyCsrfToken(deviceId: string, provided: string | undefined): boolean {
@@ -636,11 +732,21 @@ export class AuthManager {
     const nowMs = this.now();
     let pruned = false;
     for (const [deviceId, dev] of this.devices.entries()) {
-      if (this.isDeviceExpired(dev, nowMs)) {
+      const expiryReason = this.getDeviceExpiryReason(dev, nowMs);
+      if (expiryReason) {
         this.devices.delete(deviceId);
         this.csrfTokens.delete(deviceId);
         this.lastPersistByDevice.delete(deviceId);
+        this.lastWsTouchByDevice.delete(deviceId);
         pruned = true;
+        this.audit.log('device_expired', {
+          deviceId: dev.deviceId,
+          deviceName: dev.name,
+          reason: expiryReason,
+          source: 'list_devices',
+          lastSeenAt: dev.lastSeenAt,
+          expiresAt: dev.expiresAt,
+        });
       }
     }
     if (pruned) {
@@ -658,6 +764,7 @@ export class AuthManager {
     this.devices.delete(deviceId);
     this.csrfTokens.delete(deviceId);
     this.lastPersistByDevice.delete(deviceId);
+    this.lastWsTouchByDevice.delete(deviceId);
     this.saveDevices();
     this.audit.log('device_revoked', { deviceId, actor });
     return [deviceId];
@@ -671,6 +778,7 @@ export class AuthManager {
     this.devices.clear();
     this.csrfTokens.clear();
     this.lastPersistByDevice.clear();
+    this.lastWsTouchByDevice.clear();
     this.saveDevices();
     this.audit.log('devices_revoked_all', { count: ids.length, actor });
     return ids;

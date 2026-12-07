@@ -28,6 +28,7 @@ interface MockHandlers {
   stop?: () => Promise<ToolStructuredResponse> | ToolStructuredResponse;
   regenerateQr?: () => Promise<ToolStructuredResponse> | ToolStructuredResponse;
   setReadOnly?: (readOnly: boolean) => Promise<ToolStructuredResponse> | ToolStructuredResponse;
+  setAutoStart?: (autoStart: boolean) => Promise<ToolStructuredResponse> | ToolStructuredResponse;
   setDefaultModel?: (
     params: ControlSetDefaultModelRequest,
   ) => Promise<ToolStructuredResponse> | ToolStructuredResponse;
@@ -200,6 +201,12 @@ export function PanelApp() {
           const ro = Boolean(args.readOnly);
           if (handlers?.setReadOnly) return await handlers.setReadOnly(ro);
           setStatus((prev) => (prev ? { ...prev, readOnly: ro } : prev));
+          return null;
+        }
+        if (name === MCP_TOOLS.SET_AUTO_START) {
+          const enabled = Boolean(args.autoStart);
+          if (handlers?.setAutoStart) return await handlers.setAutoStart(enabled);
+          setStatus((prev) => (prev ? { ...prev, autoStart: enabled } : prev));
           return null;
         }
         if (name === MCP_TOOLS.SET_DEFAULT_MODEL) {
@@ -680,6 +687,33 @@ export function PanelApp() {
                   })
                 }
                 data-testid="readonly-switch"
+              >
+                <span className="mc-switch-thumb" />
+              </button>
+            </div>
+
+            <div className="mc-switch-divider" aria-hidden="true" />
+
+            <div className="mc-switch-row">
+              <div className="mc-switch-text">
+                <span className="mc-switch-label">启动 Antigravity 时自动开启服务</span>
+                <span className="mc-switch-desc">
+                  重启 Antigravity 后自动恢复 Tailscale 桥接，手机端可直接重连（手动停止服务将关闭此项）。
+                </span>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={Boolean(status?.autoStart)}
+                aria-label="切换启动 Antigravity 时自动开启服务"
+                className="mc-switch"
+                disabled={!status || busyAction !== null}
+                onClick={() =>
+                  void runAction('autostart', MCP_TOOLS.SET_AUTO_START, {
+                    autoStart: !status?.autoStart,
+                  })
+                }
+                data-testid="autostart-switch"
               >
                 <span className="mc-switch-thumb" />
               </button>
