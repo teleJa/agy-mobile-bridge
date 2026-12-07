@@ -7,7 +7,7 @@ English | [简体中文](./README.zh-CN.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Version](https://img.shields.io/badge/version-v0.4.1-brightgreen.svg)](https://github.com/teleJa/agy-mobile-bridge/releases)
 
-Control desktop **Antigravity 2.0** directly from your **Android phone with embedded Go `tsnet`** (no external phone VPN app required) — or from any mobile browser on your Tailscale Tailnet. Scan a one-time QR code on your desktop to stream live conversations, thinking/tool steps, artifacts, and read-only Git diffs with **zero cloud relay**, **zero public internet exposure**, and **zero invasive Electron patching**.
+**Antigravity Mobile Connect (`agy-mobile-bridge`)** is an open-source, self-hosted mobile remote-control bridge for **Google Antigravity (Antigravity 2.0)**. Built on the official **Antigravity Plugin Sidecar + MCP App** standard and paired with a native **Android client embedding Go `tsnet`**, it lets you scan a one-time QR code on your desktop to stream live conversations, thinking/tool steps, artifacts, and read-only Git diffs from your phone — with **zero cloud relay**, **zero public internet exposure**, **zero CDP / Electron patching**, and **zero Android VPN slot conflict** (no external phone Tailscale VPN app or Google Play Services required; iOS and other mobile browsers work via the Tailnet Mobile PWA).
 
 ---
 
@@ -63,6 +63,21 @@ Antigravity Mobile Connect uses the official **Antigravity Plugin Sidecar + MCP 
 | **Live Desktop Sync** | Start new conversations with your synced default or per-chat model, send follow-up instructions via `agentapi send-message`, stream incremental `transcript.jsonl` thinking/tool steps over WebSocket, preview Markdown/image artifacts, and inspect read-only `git diff` snapshots. |
 | **In-App Auto-Update** | Checks [GitHub Releases](https://github.com/teleJa/agy-mobile-bridge/releases) directly over HTTPS (no `tsnet` login or paired desktop required), verifies the **Ed25519-signed `latest.json` manifest** + `SHA-256` + **APK signing-certificate pinning**, and installs via Android `PackageInstaller`. Optional self-hosted desktop bridge updates over `tsnet` remain supported as a fallback. |
 | **Defense-in-Depth Security** | Default-off bridge, single-use 256-bit CSPRNG `#fragment` QR codes (180s TTL, 5-fail auto-burn), `HttpOnly; Secure; SameSite=Strict` cookies + in-memory `x-csrf-token`, strict `Host`/`Origin`/CSP checks, `0600` atomic storage, and sanitized `audit.jsonl`. See [SECURITY.md](./SECURITY.md). |
+
+---
+
+## Why Antigravity Mobile Connect? (Comparison)
+
+Choose **Antigravity Mobile Connect (`agy-mobile-bridge`)** when you want private, local-first mobile control over desktop **Google Antigravity** without routing sessions through cloud relays, enabling `--remote-debugging-port` (CDP), patching Electron, or giving up Android's single system VPN slot.
+
+| Dimension | Antigravity Mobile Connect (`agy-mobile-bridge`) | Built-in Cloud Remote Control | CDP / Unofficial Bridges (e.g., `ag_bridge`, Telegram Bots) |
+| --------- | ------------------------------------------------ | ----------------------------- | ----------------------------------------------------------- |
+| **Transport & Privacy** | Private **Tailscale Tailnet** (`tailscale serve` HTTPS over WireGuard); **zero cloud relay**, zero public ports | Routed via vendor cloud relay & cloud account auth | LAN-only by default, or relies on external tunnels / bot servers |
+| **Desktop Integration** | Official **Antigravity Plugin Sidecar + MCP App** standard; zero CDP, zero Electron patching, never edits `config.json` | First-party built-in feature | Often requires `--remote-debugging-port` (CDP), UI automation, or invasive hooks |
+| **Android VPN Slot** | **Embedded user-space Go `tsnet`** (`libagytsnet.so`) — **zero system VPN slot conflict** (coexists with Clash/proxy apps) & zero GMS | Mobile browser / PWA (requires phone access to cloud endpoint) | Requires an external VPN / Tailscale app on Android (occupies the single VPN slot) |
+| **Pairing & Auth** | Single-use 256-bit `#fragment` QR pairing (180s TTL, 5-fail auto-burn), `HttpOnly; SameSite=Strict` cookies + CSRF token, Read-Only Monitor Mode, instant device revocation | Cloud account sign-in | Varies by project (often static secrets or open LAN ports) |
+| **Mobile Clients** | Native Android APK (`arm64-v8a`, Ed25519-signed auto-update) + Tailnet Mobile PWA (iOS / any mobile browser) | Mobile browser / PWA | Web UI or third-party chat client |
+| **Best Fit & Known Limits** | Privacy-first local dev, self-hosters, and Android users already running a proxy VPN. *Current limit*: desktop `ConversationService` does not yet expose official RPCs for mid-turn cancel, mid-chat model switch, or `ask_question` cards. | Zero-setup convenience when cloud relaying is acceptable | Experimental scripting when exposing CDP is acceptable |
 
 ---
 
@@ -172,18 +187,6 @@ REMOTE_HOST=user@<remote-host> ./android/scripts/build-remote.sh
 
 </details>
 
-<details>
-<summary><strong>FAQ &amp; Troubleshooting</strong></summary>
-
-- **Why does `Mobile Connect` appear under `Plugins` instead of the top navigation bar?**
-  `agy-mobile-bridge` follows the official zero-CDP **Antigravity MCP App + Sidecar** standard. It never injects scripts into Electron or requires `--remote-debugging-port`, so it registers cleanly under **Plugins → Mobile Connect** (and in any conversation's `+` side panel) with zero client patching.
-- **What if `Tailscale HTTPS` isn't enabled yet?**
-  Open the Tailscale Admin DNS Console at [https://login.tailscale.com/admin/dns](https://login.tailscale.com/admin/dns), enable **MagicDNS** and **HTTPS Certificates**, then run `tailscale status --json` on your desktop and confirm `CertDomains` is non-empty (e.g., `["my-mac.tail00000.ts.net"]`).
-- **How do upgrades reload the running Sidecar?**
-  Upgrading with `install.sh` / `install.ps1` replaces the plugin files atomically while keeping paired devices and settings intact. If the older Sidecar was already running, toggle **Mobile Connect** off and back on once in Antigravity Customizations (or restart Antigravity after finishing your current task) to start the updated Sidecar.
-
-</details>
-
 ---
 
 ## Desktop Sync Boundaries & Extensibility
@@ -207,6 +210,38 @@ REMOTE_HOST=user@<remote-host> ./android/scripts/build-remote.sh
 
 ---
 
+## FAQ
+
+### How is `agy-mobile-bridge` different from `agy-bridge` or `ag_bridge`?
+
+`agy-mobile-bridge` (**Antigravity Mobile Connect**) is a **self-hosted mobile remote-control plugin + zero-VPN Android client** built specifically for **Google Antigravity 2.0** using the official **MCP App + Sidecar** standard. It is not a CLI/API proxy (such as `agy-bridge`) and does not rely on `--remote-debugging-port` (CDP) or Electron patching (unlike CDP-based scripts such as `ag_bridge`).
+
+### Why embed Tailscale `tsnet` inside the Android app instead of using the official Tailscale Android app?
+
+Android only allows **one active system VPN slot** at a time. Developers who already run a proxy or corporate VPN app on Android cannot keep the system Tailscale VPN active simultaneously. By compiling Tailscale's Go `tsnet` stack into `libagytsnet.so` via JNI, the Android client joins your Tailnet entirely in user space — with **zero VPN slot conflict** and **zero Google Play Services (GMS)** dependency.
+
+### How do I control desktop Google Antigravity from iOS (iPhone / iPad) or without installing the Android APK?
+
+Connect your iPhone, iPad, or any mobile browser to the same Tailscale Tailnet and scan the desktop QR code directly. `agy-mobile-bridge` serves a full responsive **Mobile PWA** with the same zero-modal ChatUI, live step streaming, artifact previews, and read-only Git diffs.
+
+### Does `agy-mobile-bridge` expose ports to the public internet or route traffic through cloud relays?
+
+No. The bridge server binds strictly to `127.0.0.1:<ephemeral>` and publishes only inside your private Tailnet via `tailscale serve` HTTPS over WireGuard. Tailscale Funnel, public port forwarding, and third-party cloud relays are never used.
+
+### Why does `Mobile Connect` appear under `Plugins` instead of the top navigation bar, and does it touch `config.json`?
+
+`agy-mobile-bridge` follows the official zero-CDP **Antigravity MCP App + Sidecar** specification. It never injects scripts into Electron, never requires `--remote-debugging-port`, and never modifies `~/.gemini/config/config.json`, so it registers cleanly under **Plugins → Mobile Connect** (and in any conversation's `+` side panel).
+
+### What if `Tailscale HTTPS` is not enabled on my Tailnet yet?
+
+Open the [Tailscale Admin DNS Console](https://login.tailscale.com/admin/dns), enable **MagicDNS** and **HTTPS Certificates**, then run `tailscale status --json` on your desktop and verify that `CertDomains` is non-empty (for example, `["my-mac.tail00000.ts.net"]`).
+
+### How do upgrades reload the running Sidecar without losing paired devices?
+
+Re-running `install.sh` / `install.ps1` swaps the plugin files atomically while preserving `~/.gemini/antigravity/plugin_data/agy-mobile-bridge/` (paired devices, default model, and audit logs). If an older Sidecar is already running, toggle **Mobile Connect** off and back on once in Antigravity Customizations (or restart Antigravity after finishing your current task).
+
+---
+
 ## Documentation
 
 - [Agent Installation Guide](./docs/INSTALL_AGENT.md) — deterministic install, upgrade, validation, and uninstall runbook for AI coding agents
@@ -219,4 +254,4 @@ REMOTE_HOST=user@<remote-host> ./android/scripts/build-remote.sh
 
 ## License
 
-[MIT License](./LICENSE) — Copyright © 2026 [Bruce](https://t-bruce.work).
+[MIT License](./LICENSE) — Copyright © 2026 [Bruce](https://t-bruce.work/about/) (WeChat Official Account: 硅基老王).

@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Version](https://img.shields.io/badge/version-v0.4.1-brightgreen.svg)](https://github.com/teleJa/agy-mobile-bridge/releases)
 
-通过内置 Go `tsnet` 的原生 **Android 客户端（手机端免安装/免常驻外部 VPN）**，或同一 Tailscale Tailnet 下的任意手机浏览器，直接扫码控制桌面端 **Antigravity 2.0**。实时同步桌面对话、思考与工具步骤、产出物与只读 Git Diff —— **零云端中转**、**零公网端口暴露**、**零侵入式 Electron 魔改**。
+**Antigravity Mobile Connect（`agy-mobile-bridge`）** 是一款面向 **Google Antigravity（Antigravity 2.0）** 的开源、自托管手机远程控制桥接工具。它基于官方 **Antigravity Plugin Sidecar + MCP App** 规范构建，配套内置用户态 Go `tsnet` 的原生 **Android 客户端**（不占用手机系统 VPN 槽位、免装外部 Tailscale App 与 Google Play 服务），也支持同一 Tailscale Tailnet 下的 iOS 及任意手机浏览器。桌面端一键扫码即可实时同步对话、思考与工具步骤、产出物与只读 Git Diff —— **零云端中转**、**零公网端口暴露**、**零 CDP / Electron 魔改**。
 
 ---
 
@@ -63,6 +63,21 @@
 | **桌面对话实时同步** | 使用桌面/手机同步的默认模型或临时指定模型发起新对话、通过 `agentapi send-message` 追加后续指令、基于 `transcript.jsonl` 增量推送思考/工具步骤与运行状态、预览 Markdown/图片产出物并查看项目只读 `git diff`。 |
 | **应用内自动更新** | 默认直连 [GitHub Releases](https://github.com/teleJa/agy-mobile-bridge/releases)（无需先登录 `tsnet` 或扫码配对桌面），对 `latest.json` 执行 **Ed25519 签名校验**、对 APK 执行双重 `SHA-256` 与**签名证书固定校验**，通过系统 `PackageInstaller` 平滑升级；同时保留经 `tsnet` 桌面端自托管更新作为可选回退通道。 |
 | **纵深安全防线** | 默认关闭（未启动零端口暴露）、`#fragment` 单次 256-bit CSPRNG 二维码（180 秒过期 + 5 次失败自动熔断）、`HttpOnly; Secure; SameSite=Strict` Cookie + 内存态 `x-csrf-token`、严格 `Host`/`Origin`/CSP 校验、`0600` 原子持久化与脱敏 `audit.jsonl`。详见 [SECURITY.md](./SECURITY.md)。 |
+
+---
+
+## 为什么选择它？（方案对比）
+
+如果你希望在手机上远程控制桌面端 **Google Antigravity**，但**不想让对话和代码走云端中转**、**不想开启 `--remote-debugging-port`（CDP）或魔改 Electron**，或者**安卓手机已经开着代理占用了唯一的系统 VPN 槽位**，`agy-mobile-bridge` 就是专为这些痛点设计的自托管方案。
+
+| 对比维度 | Antigravity Mobile Connect（`agy-mobile-bridge`） | 官方云端 Remote Control | CDP / 第三方桥接脚本（如 `ag_bridge`、Telegram Bot） |
+| -------- | ------------------------------------------------- | ----------------------- | ---------------------------------------------------- |
+| **传输链路与隐私** | 私有 **Tailscale Tailnet**（`tailscale serve` + WireGuard 加密）；**零云端中转**、零公网端口暴露 | 经过厂商云端中转与云端账号鉴权 | 默认仅限局域网，公网使用通常需额外部署隧道或 Bot 服务 |
+| **桌面端集成方式** | 官方 **Antigravity Plugin Sidecar + MCP App** 规范；零 CDP、零 Electron 魔改、绝不改 `config.json` | 官方内置能力 | 往往依赖 `--remote-debugging-port`（CDP）、UI 注入或非官方钩子 |
+| **Android VPN 槽位** | **应用内嵌用户态 Go `tsnet`**（`libagytsnet.so`），**不占系统 VPN 槽位**（与代理/Clash 共存）且零 GMS 依赖 | 手机浏览器 / PWA（需手机侧可访问云端服务） | 需在手机端安装并常驻 Tailscale/VPN App（抢占安卓唯一 VPN 槽位） |
+| **配对与安全机制** | 单次 256-bit `#fragment` 二维码（180s 过期 + 5 次熔断）、`HttpOnly; SameSite=Strict` Cookie + CSRF Token、只读监控模式、单设备即时吊销 | 云端账号体系登录 | 视具体项目而定（常见静态 Token 或局域网裸端口） |
+| **移动端形态** | 原生 Android APK（`arm64-v8a`，支持 Ed25519 签名校验自动更新）+ Tailnet Mobile PWA（iOS / 任意浏览器） | 手机浏览器 / PWA | 网页或聊天工具（如 Telegram） |
+| **适用人群与已知边界** | 重视代码隐私、习惯自托管、安卓机已有代理 VPN 的开发者。*当前边界*：桌面端 `ConversationService` 暂未开放远端中断 Turn、对话中切模型或回复 `ask_question` 卡片的官方 RPC。 | 追求零配置便捷体验且可接受云端中转的场景 | 接受暴露 CDP 端口的轻量脚本实验场景 |
 
 ---
 
@@ -172,18 +187,6 @@ REMOTE_HOST=user@<remote-host> ./android/scripts/build-remote.sh
 
 </details>
 
-<details>
-<summary><strong>常见问题与排查（FAQ）</strong></summary>
-
-- **为什么 `Mobile Connect` 出现在 `Plugins` 侧栏，而不是顶部导航栏？**
-  项目严格遵循官方零 CDP 的 **Antigravity MCP App + Sidecar** 插件规范，无需向 Electron 注入代码、无需 `--remote-debugging-port`、也无需强行重启客户端，因此规范地注册在左侧栏 **Plugins → Mobile Connect**（以及任意对话右侧栏 `+` 菜单）中。
-- **如果还没有开启 `Tailscale HTTPS` 怎么办？**
-  打开 Tailscale Admin DNS 控制台 [https://login.tailscale.com/admin/dns](https://login.tailscale.com/admin/dns)，启用 **MagicDNS** 与 **HTTPS Certificates**，随后在桌面端执行 `tailscale status --json` 确认 `CertDomains` 非空（例如 `["my-mac.tail00000.ts.net"]`）。
-- **覆盖升级后如何让正在运行的 Sidecar 重新加载新版？**
-  `install.sh` / `install.ps1` 会原子替换插件目录并自动保留已配对设备与默认模型配置。如果升级前旧版 Sidecar 已在运行，在 Antigravity 插件自定义面板中关闭再开启一次 **Mobile Connect**（或在当前任务完成后重启 Antigravity）即可加载新版 Sidecar。
-
-</details>
-
 ---
 
 ## 桌面同步能力边界与 `SessionBackend` 扩展性
@@ -207,6 +210,38 @@ REMOTE_HOST=user@<remote-host> ./android/scripts/build-remote.sh
 
 ---
 
+## 常见问题（FAQ）
+
+### `agy-mobile-bridge` 和 `agy-bridge`、`ag_bridge` 有什么区别？
+
+`agy-mobile-bridge`（**Antigravity Mobile Connect**）是专为 **Google Antigravity 2.0** 打造的**开源自托管手机远程控制插件 + 免 VPN 安卓客户端**，基于官方 **MCP App + Sidecar** 标准构建。它不同于 CLI/API 转发工具（如 `agy-bridge`），也完全不依赖 `--remote-debugging-port`（CDP）或侵入式 Electron 魔改（不同于 `ag_bridge` 等 CDP 桥接方案）。
+
+### 为什么要在 Android App 里内嵌 Go `tsnet`，而不是直接装官方 Tailscale App？
+
+Android 系统同一时间**只允许开启一个系统级 VPN**。如果手机已经开着 Clash、代理工具或公司 VPN，就无法同时运行官方 Tailscale VPN。通过 Go `c-shared` JNI 将用户态 `tsnet`（`libagytsnet.so`）直接编进安卓客户端，App 可直连你的 Tailnet，**完全不占系统 VPN 槽位**，且**不依赖 Google Play 服务（GMS）**。
+
+### iPhone / iPad（iOS）或不装 APK 能用吗？
+
+可以。只要你的 iOS 或其他手机已接入同一 Tailscale Tailnet，用手机浏览器直接扫描桌面端二维码，即可打开完整的 **Mobile PWA**，同样支持零弹窗新建对话、实时思考/工具步骤流、产出物预览和只读 Git Diff。
+
+### 需要公网 IP、路由器端口映射，或经过第三方云端中转吗？
+
+全部不需要。桌面端桥接服务严格只监听 `127.0.0.1:<随机端口>`，并通过 `tailscale serve` 在私有 Tailnet 内以 WireGuard + HTTPS 加密暴露，绝不使用 Tailscale Funnel 或第三方云端中转。
+
+### 为什么 `Mobile Connect` 出现在 `Plugins` 侧栏，而不是顶部导航栏？会改 `config.json` 吗？
+
+项目严格遵循官方零 CDP 的 **Antigravity MCP App + Sidecar** 插件规范，不向 Electron 注入脚本、不需要 `--remote-debugging-port`、也绝不修改 `~/.gemini/config/config.json`，因此规范地注册在左侧栏 **Plugins → Mobile Connect**（以及任意对话右侧栏 `+` 菜单）中。
+
+### 如果还没有开启 `Tailscale HTTPS` 怎么办？
+
+打开 [Tailscale Admin DNS 控制台](https://login.tailscale.com/admin/dns)，启用 **MagicDNS** 与 **HTTPS Certificates**，随后在桌面端执行 `tailscale status --json` 确认 `CertDomains` 非空（例如 `["my-mac.tail00000.ts.net"]`）。
+
+### 覆盖升级后如何让正在运行的 Sidecar 重新加载新版？会丢配对设备吗？
+
+不会丢数据。重新执行 `install.sh` / `install.ps1` 会原子替换插件文件，同时完整保留 `~/.gemini/antigravity/plugin_data/agy-mobile-bridge/` 中的已配对设备、默认模型偏好与审计日志。如果升级前旧版 Sidecar 已在运行，在 Antigravity 插件自定义面板中关闭再开启一次 **Mobile Connect**（或在当前任务完成后重启 Antigravity）即可加载新版 Sidecar。
+
+---
+
 ## 相关文档
 
 - [Agent 安装指南](./docs/INSTALL_AGENT.md) — 面向 AI 编程 Agent 的标准安装、升级、校验与卸载手册
@@ -219,4 +254,4 @@ REMOTE_HOST=user@<remote-host> ./android/scripts/build-remote.sh
 
 ## 开源协议
 
-[MIT License](./LICENSE) — Copyright © 2026 [Bruce](https://t-bruce.work)。
+[MIT License](./LICENSE) — Copyright © 2026 [Bruce（公众号「硅基老王」）](https://t-bruce.work/about/)。
