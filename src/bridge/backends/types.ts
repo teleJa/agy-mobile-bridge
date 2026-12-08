@@ -63,6 +63,13 @@ export interface SendMessageOptions {
   projectId?: string;
 }
 
+export interface MediaFileResult {
+  filePath: string;
+  mimeType: string;
+  sizeBytes: number;
+  fileName: string;
+}
+
 export interface SessionBackend {
   readonly id: string;
   readonly name: string;
@@ -100,6 +107,8 @@ export interface SessionBackend {
   listArtifacts(conversationId: string): Promise<ArtifactSummary[]>;
 
   readArtifact(conversationId: string, relativePath: string): Promise<ArtifactContent>;
+
+  readMedia(conversationId: string, src: string): Promise<MediaFileResult>;
 
   getGitDiff(projectId: string): Promise<GitStatusDiff>;
 

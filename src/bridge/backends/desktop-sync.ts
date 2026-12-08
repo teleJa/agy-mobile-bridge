@@ -14,7 +14,7 @@ import {
 } from 'node:fs';
 import http from 'node:http';
 import { homedir } from 'node:os';
-import { basename, extname, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { MOBILE_MESSAGE_TITLE, SECURITY } from '../../shared/protocol.js';
@@ -33,6 +33,7 @@ import type {
   SendMessageResponse,
   TranscriptEntry,
   TranscriptEntryType,
+  TranscriptImage,
   TranscriptPageResponse,
   TranscriptRole,
   TranscriptSource,
@@ -43,6 +44,7 @@ import type {
   GetTranscriptOptions,
   ListConversationsOptions,
   ListConversationsResult,
+  MediaFileResult,
   SendMessageOptions,
   SessionBackend,
   SubscribeTranscriptOptions,
@@ -55,6 +57,7 @@ const MAX_FULL_FIELD_BYTES = 64 * 1024;
 const MAX_ARTIFACT_WALK_DEPTH = 3;
 const DEFAULT_TRANSCRIPT_LIMIT = 100;
 const LS_REQUEST_TIMEOUT_MS = 15_000;
+const LIST_CONVERSATIONS_TIMEOUT_MS = 45_000;
 const AGENTAPI_TIMEOUT_MS = 30_000;
 const GIT_TIMEOUT_MS = 10_000;
 
@@ -106,6 +109,40 @@ export function unwrapUserRequest(raw: string): string {
   return raw
     .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, '')
     .trim();
+}
+
+export function extractUploadedImages(raw: string): TranscriptImage[] {
+  const images: TranscriptImage[] = [];
+  const seen = new Set<string>();
+  const metaRe = /<ADDITIONAL_METADATA>([\s\S]*?)<\/ADDITIONAL_METADATA>/g;
+  let metaMatch: RegExpExecArray | null;
+  while ((metaMatch = metaRe.exec(raw)) !== null) {
+    const block = metaMatch[1] ?? '';
+    const lines = block.split(/\r?\n/);
+    let inUploadedList = false;
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (/^The user has uploaded \d+ image\(s\):/i.test(trimmed)) {
+        inUploadedList = true;
+        continue;
+      }
+      if (!inUploadedList) continue;
+      if (trimmed.startsWith('- ')) {
+        const candidate = trimmed.slice(2).trim();
+        const cleanPath = candidate.replace(/^`(.+)`$/, '$1').trim();
+        if (cleanPath && getMediaMimeType(cleanPath) && !seen.has(cleanPath)) {
+          seen.add(cleanPath);
+          images.push({
+            src: cleanPath,
+            alt: basename(cleanPath),
+          });
+        }
+      } else if (trimmed.length > 0) {
+        inUploadedList = false;
+      }
+    }
+  }
+  return images;
 }
 
 export function parseMobileSystemMessage(
@@ -263,6 +300,7 @@ export function parseTranscriptLine(rawLine: string): TranscriptEntry | null {
   let content = rawContentStr;
   let rawContent: string | undefined;
   let viaMobile: boolean | undefined;
+  let images: TranscriptImage[] | undefined;
 
   if (type === 'USER_INPUT') {
     role = 'user';
@@ -270,6 +308,10 @@ export function parseTranscriptLine(rawLine: string): TranscriptEntry | null {
     content = unwrapped;
     if (unwrapped !== rawContentStr) {
       rawContent = rawContentStr;
+    }
+    const uploadedImages = extractUploadedImages(rawContentStr);
+    if (uploadedImages.length > 0) {
+      images = uploadedImages;
     }
   } else if (type === 'SYSTEM_MESSAGE') {
     const parsedSys = parseMobileSystemMessage(rawContentStr);
@@ -309,6 +351,7 @@ export function parseTranscriptLine(rawLine: string): TranscriptEntry | null {
   };
   if (rawContent !== undefined) entry.rawContent = rawContent;
   if (viaMobile !== undefined) entry.viaMobile = viaMobile;
+  if (images !== undefined) entry.images = images;
   if (thinking !== undefined) entry.thinking = thinking;
   if (model !== undefined) entry.model = model;
   if (toolCalls !== undefined) entry.toolCalls = toolCalls;
@@ -373,6 +416,51 @@ export function safeResolveArtifactPath(convBrainDir: string, relativePath: stri
 // MIME & file helpers
 // ---------------------------------------------------------------------------
 
+export const MEDIA_IMAGE_MIME_BY_EXT: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.bmp': 'image/bmp',
+  '.ico': 'image/x-icon',
+  '.avif': 'image/avif',
+  '.svg': 'image/svg+xml',
+};
+
+export function getMediaMimeType(filePath: string): string | null {
+  const ext = extname(filePath).toLowerCase();
+  return MEDIA_IMAGE_MIME_BY_EXT[ext] ?? null;
+}
+
+function createCodedError(code: string, message: string): Error & { code: string } {
+  const err = new Error(message) as Error & { code: string };
+  err.code = code;
+  return err;
+}
+
+function resolvePathCanonical(targetPath: string): string {
+  const abs = resolve(targetPath);
+  if (existsSync(abs)) {
+    return realpathSync(abs);
+  }
+  const missingSegments: string[] = [];
+  let cursor = abs;
+  while (!existsSync(cursor)) {
+    const parent = dirname(cursor);
+    if (parent === cursor) break;
+    missingSegments.unshift(basename(cursor));
+    cursor = parent;
+  }
+  const realAncestor = existsSync(cursor) ? realpathSync(cursor) : cursor;
+  return join(realAncestor, ...missingSegments);
+}
+
+function isStrictlyInside(target: string, root: string): boolean {
+  const prefix = root.endsWith(sep) ? root : `${root}${sep}`;
+  return target.startsWith(prefix);
+}
+
 const MIME_BY_EXT: Record<string, string> = {
   '.md': 'text/markdown; charset=utf-8',
   '.markdown': 'text/markdown; charset=utf-8',
@@ -386,16 +474,11 @@ const MIME_BY_EXT: Record<string, string> = {
   '.yaml': 'text/yaml; charset=utf-8',
   '.yml': 'text/yaml; charset=utf-8',
   '.csv': 'text/csv; charset=utf-8',
-  '.svg': 'image/svg+xml',
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.webp': 'image/webp',
-  '.gif': 'image/gif',
+  ...MEDIA_IMAGE_MIME_BY_EXT,
   '.pdf': 'application/pdf',
 };
 
-const BINARY_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
+const BINARY_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.ico', '.avif']);
 
 function mimeForFile(fileName: string): { mimeType: string; isMarkdown: boolean; isImage: boolean } {
   const ext = extname(fileName).toLowerCase();
@@ -463,6 +546,7 @@ function callConversationService<T>(
   csrfToken: string,
   method: string,
   payload: Record<string, unknown>,
+  timeoutMs: number = LS_REQUEST_TIMEOUT_MS,
 ): Promise<T> {
   const { hostname, port } = parseLsAddress(lsAddress);
   const body = JSON.stringify(payload);
@@ -479,7 +563,7 @@ function callConversationService<T>(
           'Connect-Protocol-Version': '1',
           'x-antigravity-csrf-token': csrfToken,
         },
-        timeout: LS_REQUEST_TIMEOUT_MS,
+        timeout: timeoutMs,
       },
       (res) => {
         const chunks: Buffer[] = [];
@@ -519,7 +603,7 @@ function callConversationService<T>(
       },
     );
     req.on('timeout', () => {
-      req.destroy(new Error(`ConversationService/${method} timed out after ${LS_REQUEST_TIMEOUT_MS}ms`));
+      req.destroy(new Error(`ConversationService/${method} timed out after ${timeoutMs}ms`));
     });
     req.on('error', (err) => reject(err));
     req.end(body);
@@ -571,7 +655,9 @@ function mapConversation(
   projectNames: Map<string, string>,
 ): ConversationSummary {
   const id = String(raw.id ?? '');
-  const projectId = raw.metadata?.projectId || 'outside-of-project';
+  const rawProjectId =
+    typeof raw.metadata?.projectId === 'string' ? raw.metadata.projectId.trim() : '';
+  const projectId = rawProjectId || 'outside-of-project';
   const summary = raw.state?.summary || '';
   const title = raw.annotations?.title || summary || id.slice(0, 8);
   const metaTags = Array.isArray(raw.metadata?.tags) ? raw.metadata.tags : [];
@@ -583,6 +669,7 @@ function mapConversation(
     projectId,
     projectName:
       projectNames.get(projectId) ??
+      projectNames.get(projectId.toLowerCase()) ??
       (projectId === 'outside-of-project' ? '未归属项目' : undefined),
     title,
     summary,
@@ -646,11 +733,18 @@ function enrichFromFullTranscript(entries: TranscriptEntry[], fullPath: string):
     const fullObj = fullByStep.get(entry.stepIndex);
     if (!fullObj) continue;
     if (entry.truncatedFields?.includes('content') && typeof fullObj.content === 'string') {
-      const text = fullObj.content;
+      const rawText = fullObj.content;
+      const text = entry.type === 'USER_INPUT' ? unwrapUserRequest(rawText) : rawText;
       entry.content =
         text.length > MAX_FULL_FIELD_BYTES
           ? `${text.slice(0, MAX_FULL_FIELD_BYTES)}\n... [truncated at ${MAX_FULL_FIELD_BYTES} bytes]`
           : text;
+      if (entry.type === 'USER_INPUT') {
+        const uploadedImages = extractUploadedImages(rawText);
+        if (uploadedImages.length > 0) {
+          entry.images = uploadedImages;
+        }
+      }
     }
     if (entry.truncatedFields?.includes('thinking') && typeof fullObj.thinking === 'string') {
       const text = fullObj.thinking;
@@ -783,6 +877,7 @@ export function createDesktopSyncBackend(options: DesktopSyncOptions = {}): Sess
     const projects = await listProjects();
     for (const p of projects) {
       map.set(p.id, p.name);
+      map.set(p.id.toLowerCase(), p.name);
     }
     return map;
   }
@@ -794,8 +889,10 @@ export function createDesktopSyncBackend(options: DesktopSyncOptions = {}): Sess
       pageSize: Math.min(100, Math.max(1, opts.pageSize ?? 50)),
       includeArchived: Boolean(opts.includeArchived),
     };
-    if (opts.projectId) body.projectId = opts.projectId;
-    if (opts.pageToken) body.pageToken = opts.pageToken;
+    const trimmedProjectId = typeof opts.projectId === 'string' ? opts.projectId.trim() : '';
+    const trimmedPageToken = typeof opts.pageToken === 'string' ? opts.pageToken.trim() : '';
+    if (trimmedProjectId) body.projectId = trimmedProjectId;
+    if (trimmedPageToken) body.pageToken = trimmedPageToken;
 
     const [res, projectNames] = await Promise.all([
       callConversationService<{ conversations?: RawConversation[]; nextPageToken?: string }>(
@@ -803,6 +900,7 @@ export function createDesktopSyncBackend(options: DesktopSyncOptions = {}): Sess
         csrfToken,
         'ListConversations',
         body,
+        LIST_CONVERSATIONS_TIMEOUT_MS,
       ),
       buildProjectNameMap(),
     ]);
@@ -1308,6 +1406,211 @@ export function createDesktopSyncBackend(options: DesktopSyncOptions = {}): Sess
     };
   }
 
+  async function getConversationProjectFolderRoots(safeConvId: string): Promise<string[]> {
+    if (!lsAddress) return [];
+    let conv: ConversationSummary | null = null;
+    try {
+      conv = await getConversation(safeConvId);
+    } catch {
+      return [];
+    }
+    if (!conv?.projectId || conv.projectId === 'outside-of-project') {
+      return [];
+    }
+    const projects = await listProjects();
+    const targetPidLower = conv.projectId.toLowerCase();
+    const project = projects.find(
+      (p) => p.id === conv.projectId || p.id.toLowerCase() === targetPidLower,
+    );
+    if (!project) return [];
+
+    const roots: string[] = [];
+    for (const folder of project.folders) {
+      if (!folder.path) continue;
+      try {
+        roots.push(resolvePathCanonical(folder.path));
+      } catch {
+        // Ignore unresolvable project folder paths
+      }
+    }
+    return roots;
+  }
+
+  function validateAndBuildMediaResult(
+    candidatePath: string,
+    allowedRoots: string[],
+  ): MediaFileResult {
+    if (!existsSync(candidatePath)) {
+      throw createCodedError('NOT_FOUND', 'Media file not found');
+    }
+    const realTarget = realpathSync(candidatePath);
+    if (!allowedRoots.some((root) => isStrictlyInside(realTarget, root))) {
+      throw createCodedError('FORBIDDEN', 'Media symlink escapes allowed directories');
+    }
+    const mimeType = getMediaMimeType(realTarget);
+    if (!mimeType) {
+      throw createCodedError('FORBIDDEN', 'Only image files are allowed');
+    }
+    const st = statSync(realTarget);
+    if (!st.isFile()) {
+      throw createCodedError('FORBIDDEN', 'Media path is not a regular file');
+    }
+    if (st.size > SECURITY.MAX_MEDIA_BYTES) {
+      throw createCodedError(
+        'PAYLOAD_TOO_LARGE',
+        `Media file exceeds maximum size of ${SECURITY.MAX_MEDIA_BYTES} bytes`,
+      );
+    }
+    return {
+      filePath: realTarget,
+      mimeType,
+      sizeBytes: st.size,
+      fileName: basename(realTarget),
+    };
+  }
+
+  async function readMedia(conversationId: string, src: string): Promise<MediaFileResult> {
+    const safeId = assertSafeId(conversationId, 'conversationId');
+    const rawSrc = String(src ?? '').trim();
+    if (!rawSrc || rawSrc.includes('\0')) {
+      throw createCodedError('INVALID_ARGUMENT', 'Invalid media source');
+    }
+
+    let isAbsoluteInput = false;
+    let fromFileUrl = false;
+    let parsedPath = rawSrc;
+
+    if (/^file:/i.test(rawSrc)) {
+      fromFileUrl = true;
+      isAbsoluteInput = true;
+      try {
+        parsedPath = fileURLToPath(rawSrc);
+      } catch {
+        throw createCodedError('FORBIDDEN', 'Invalid or disallowed file URL');
+      }
+    } else if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rawSrc)) {
+      throw createCodedError('FORBIDDEN', 'Non-local media schemes are not allowed');
+    } else if (rawSrc.startsWith('/') || rawSrc.startsWith('\\')) {
+      isAbsoluteInput = true;
+      parsedPath = rawSrc;
+    }
+
+    if (parsedPath.includes('\0')) {
+      throw createCodedError('INVALID_ARGUMENT', 'Invalid media source');
+    }
+
+    const realBrainRoot = resolvePathCanonical(join(appDataDir, 'brain'));
+
+    if (isAbsoluteInput) {
+      if (!getMediaMimeType(parsedPath)) {
+        throw createCodedError('FORBIDDEN', 'Only image files are allowed');
+      }
+
+      let candidatePath = parsedPath;
+      if (!fromFileUrl && !existsSync(candidatePath) && candidatePath.includes('%')) {
+        try {
+          const decoded = decodeURIComponent(candidatePath);
+          if (!decoded.includes('\0') && getMediaMimeType(decoded) && existsSync(decoded)) {
+            candidatePath = decoded;
+          }
+        } catch {
+          // Keep original literal path
+        }
+      }
+
+      const canonical = resolvePathCanonical(candidatePath);
+      if (isStrictlyInside(canonical, realBrainRoot)) {
+        return validateAndBuildMediaResult(candidatePath, [realBrainRoot]);
+      }
+
+      const projectRoots = await getConversationProjectFolderRoots(safeId);
+      const allowedRoots = [realBrainRoot, ...projectRoots];
+      if (!allowedRoots.some((root) => isStrictlyInside(canonical, root))) {
+        throw createCodedError('FORBIDDEN', 'Media path is outside allowed directories');
+      }
+      return validateAndBuildMediaResult(candidatePath, allowedRoots);
+    }
+
+    // Relative media path
+    if (parsedPath.includes('\\')) {
+      throw createCodedError('FORBIDDEN', 'Disallowed path separator in relative media path');
+    }
+    const rawSegments = parsedPath.split('/').filter(Boolean);
+    if (rawSegments.length === 0) {
+      throw createCodedError('INVALID_ARGUMENT', 'Empty media path');
+    }
+    if (rawSegments.some((seg) => seg === '..')) {
+      throw createCodedError('FORBIDDEN', 'Path traversal is not allowed in media path');
+    }
+    const cleanSegments = rawSegments.filter((seg) => seg !== '.');
+    if (cleanSegments.length === 0) {
+      throw createCodedError('INVALID_ARGUMENT', 'Empty media path');
+    }
+    if (!getMediaMimeType(cleanSegments[cleanSegments.length - 1])) {
+      throw createCodedError('FORBIDDEN', 'Only image files are allowed');
+    }
+
+    let decodedSegments: string[] | null = null;
+    if (cleanSegments.some((seg) => seg.includes('%'))) {
+      let candidateDecoded: string[];
+      try {
+        candidateDecoded = cleanSegments.map((seg) => decodeURIComponent(seg));
+      } catch {
+        candidateDecoded = [];
+      }
+      if (candidateDecoded.length > 0) {
+        const hasTraversalOrSep = candidateDecoded.some(
+          (seg) => seg === '..' || seg.includes('/') || seg.includes('\\') || seg.includes('\0'),
+        );
+        if (hasTraversalOrSep) {
+          throw createCodedError('FORBIDDEN', 'Path traversal is not allowed in media path');
+        }
+        const filteredDecoded = candidateDecoded.filter((seg) => seg && seg !== '.');
+        if (
+          filteredDecoded.length > 0 &&
+          getMediaMimeType(filteredDecoded[filteredDecoded.length - 1])
+        ) {
+          decodedSegments = filteredDecoded;
+        }
+      }
+    }
+
+    const tryBase = (baseDir: string, allowedRoots: string[]): MediaFileResult | null => {
+      if (!existsSync(baseDir)) return null;
+      const realBase = realpathSync(baseDir);
+      const segmentVariants = decodedSegments ? [cleanSegments, decodedSegments] : [cleanSegments];
+      for (const segs of segmentVariants) {
+        const candidate = resolve(realBase, ...segs);
+        if (!isStrictlyInside(candidate, realBase)) {
+          throw createCodedError('FORBIDDEN', 'Media path escapes allowed directory');
+        }
+        if (existsSync(candidate)) {
+          return validateAndBuildMediaResult(candidate, allowedRoots);
+        }
+      }
+      return null;
+    };
+
+    const convBrainDir = getBrainDir(safeId);
+    const brainBases = [
+      convBrainDir,
+      join(convBrainDir, 'scratch'),
+      join(convBrainDir, '.user_uploaded'),
+    ];
+    for (const baseDir of brainBases) {
+      const found = tryBase(baseDir, [realBrainRoot]);
+      if (found) return found;
+    }
+
+    const projectRoots = await getConversationProjectFolderRoots(safeId);
+    for (const projRoot of projectRoots) {
+      const found = tryBase(projRoot, [projRoot]);
+      if (found) return found;
+    }
+
+    throw createCodedError('NOT_FOUND', 'Media file not found');
+  }
+
   async function readSingleGitFolderDiff(folderPath: string): Promise<GitFolderDiff> {
     const gitOpts = {
       cwd: folderPath,
@@ -1439,6 +1742,7 @@ export function createDesktopSyncBackend(options: DesktopSyncOptions = {}): Sess
     sendMessage,
     listArtifacts,
     readArtifact,
+    readMedia,
     getGitDiff,
     dispose,
   };

@@ -32,6 +32,7 @@ export interface HistoryDrawerProps {
   conversations: ConversationSummary[];
   activeConversationId: string | null;
   filterProjectId: string;
+  loadedFilterProjectId: string | null;
   defaultModel: string;
   themeMode: ThemeMode;
   wsStatus: WsConnectionStatus;
@@ -42,7 +43,7 @@ export interface HistoryDrawerProps {
   onClose: () => void;
   onNewChat: () => void;
   onOpenConversation: (conversation: ConversationSummary) => void;
-  onSelectFilterProject: (projectId: string) => void;
+  onSelectProjectFilter: (projectId: string) => void;
   onRefresh: () => void;
   onLoadMore: () => void;
   onOpenSettings: () => void;
@@ -68,6 +69,7 @@ export function HistoryDrawer({
   conversations,
   activeConversationId,
   filterProjectId,
+  loadedFilterProjectId,
   defaultModel,
   themeMode,
   wsStatus,
@@ -78,7 +80,7 @@ export function HistoryDrawer({
   onClose,
   onNewChat,
   onOpenConversation,
-  onSelectFilterProject,
+  onSelectProjectFilter,
   onRefresh,
   onLoadMore,
   onOpenSettings,
@@ -106,12 +108,16 @@ export function HistoryDrawer({
     return map;
   }, [projects]);
 
+  const isProjectMismatch = loadedFilterProjectId !== filterProjectId;
+  const isSwitchingProject = loading && isProjectMismatch;
+
   const filteredConversations = useMemo(() => {
+    // Never show previous project's stale conversations while switching or after a failed switch.
+    if (isProjectMismatch) {
+      return [];
+    }
     const q = searchQuery.trim().toLowerCase();
     return conversations.filter((conv) => {
-      if (filterProjectId && conv.projectId !== filterProjectId) {
-        return false;
-      }
       if (!q) return true;
       const projName = conv.projectName || projectNameMap.get(conv.projectId) || '';
       return (
@@ -121,7 +127,7 @@ export function HistoryDrawer({
         conv.id.toLowerCase().includes(q)
       );
     });
-  }, [conversations, filterProjectId, searchQuery, projectNameMap]);
+  }, [conversations, isProjectMismatch, searchQuery, projectNameMap]);
 
   const grouped = useMemo(() => {
     const running: ConversationSummary[] = [];
@@ -215,7 +221,8 @@ export function HistoryDrawer({
             <button
               type="button"
               className={`drawer-filter-pill ${filterProjectId === '' ? 'active' : ''}`}
-              onClick={() => onSelectFilterProject('')}
+              aria-pressed={filterProjectId === ''}
+              onClick={() => onSelectProjectFilter('')}
             >
               全部
             </button>
@@ -224,7 +231,8 @@ export function HistoryDrawer({
                 key={p.id}
                 type="button"
                 className={`drawer-filter-pill ${filterProjectId === p.id ? 'active' : ''}`}
-                onClick={() => onSelectFilterProject(p.id)}
+                aria-pressed={filterProjectId === p.id}
+                onClick={() => onSelectProjectFilter(p.id)}
               >
                 {p.name}
               </button>
@@ -245,37 +253,59 @@ export function HistoryDrawer({
             </div>
           )}
 
-          {loading && conversations.length === 0 ? (
-            <div className="skeleton-list" aria-label="正在加载对话列表">
-              {[0, 1, 2, 3].map((i) => (
-                <div key={i} className="skeleton-card">
-                  <div className="skeleton-line w-65" />
-                  <div className="skeleton-line w-40" />
-                </div>
-              ))}
+          {loading && !isSwitchingProject && grouped.length > 0 && (
+            <div className="drawer-inline-loading" role="status" aria-live="polite">
+              <span className="spinner-sm" aria-hidden="true" />
+              <span>正在刷新对话…</span>
+            </div>
+          )}
+
+          {isSwitchingProject || (loading && grouped.length === 0) ? (
+            <div className="drawer-loading-state" role="status" aria-live="polite">
+              <div className="drawer-inline-loading">
+                <span className="spinner-sm" aria-hidden="true" />
+                <span>
+                  {filterProjectId
+                    ? `正在加载「${projectNameMap.get(filterProjectId) || filterProjectId}」的对话…`
+                    : '正在加载对话列表…'}
+                </span>
+              </div>
+              <div className="skeleton-list" aria-hidden="true">
+                {[0, 1, 2, 3].map((i) => (
+                  <div key={i} className="skeleton-card">
+                    <div className="skeleton-line w-65" />
+                    <div className="skeleton-line w-40" />
+                  </div>
+                ))}
+              </div>
             </div>
           ) : grouped.length === 0 ? (
-            <div className="drawer-empty">
-              <div className="drawer-empty-title">
-                {searchQuery
-                  ? '未找到匹配的对话记录'
-                  : filterProjectId
-                    ? '该项目下暂无对话'
-                    : '暂无历史对话'}
+            !error && (
+              <div className="drawer-empty">
+                <div className="drawer-empty-title">
+                  {searchQuery
+                    ? '未找到匹配的对话记录'
+                    : filterProjectId
+                      ? '该项目下暂无对话'
+                      : '暂无历史对话'}
+                </div>
+                {(searchQuery || filterProjectId) && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => {
+                      if (searchQuery) {
+                        setSearchQuery('');
+                      } else {
+                        onSelectProjectFilter('');
+                      }
+                    }}
+                  >
+                    {searchQuery ? '清除搜索' : '查看全部对话'}
+                  </button>
+                )}
               </div>
-              {searchQuery && (
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  onClick={() => {
-                    setSearchQuery('');
-                    onSelectFilterProject('');
-                  }}
-                >
-                  清除筛选
-                </button>
-              )}
-            </div>
+            )
           ) : (
             grouped.map((group) => (
               <section key={group.key} className="drawer-group">
@@ -336,7 +366,7 @@ export function HistoryDrawer({
             ))
           )}
 
-          {hasMore && !searchQuery && (
+          {hasMore && !searchQuery && !loading && !isProjectMismatch && (
             <div className="drawer-load-more">
               <button
                 type="button"

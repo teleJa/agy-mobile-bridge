@@ -10,6 +10,7 @@ import type {
   BackendCapabilities,
   ConversationRunState,
   TranscriptEntry,
+  TranscriptImage,
 } from '../../shared/types.js';
 import { getFriendlyErrorMessage, sendMessage } from '../api.js';
 import {
@@ -23,13 +24,19 @@ import {
   IconArrowDown,
   IconArrowUp,
   IconChevronRight,
+  IconImage,
   IconLock,
   IconLogo,
   IconSmartphone,
   IconSparkles,
   IconTerminal,
 } from './Icons.js';
-import { MarkdownView } from './MarkdownView.js';
+import { ImageLightbox, type LightboxImage } from './ImageLightbox.js';
+import {
+  extractImageLabel,
+  MarkdownView,
+  resolveImageSrc,
+} from './MarkdownView.js';
 
 export interface OptimisticPromptHint {
   conversationId: string;
@@ -79,14 +86,86 @@ function formatUsageFooter(entry: TranscriptEntry): string | null {
   return parts.length > 0 ? parts.join(' · ') : null;
 }
 
-function MessageItem({ entry }: { entry: TranscriptEntry }) {
+function UserImageThumb({
+  image,
+  conversationId,
+  onOpenImage,
+}: {
+  image: TranscriptImage;
+  conversationId: string;
+  onOpenImage: (image: LightboxImage) => void;
+}) {
+  const resolvedSrc = useMemo(
+    () => resolveImageSrc(image.src, conversationId),
+    [image.src, conversationId],
+  );
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+  }, [resolvedSrc]);
+
+  const label = extractImageLabel(image.src, image.alt);
+
+  if (!resolvedSrc || failed) {
+    return (
+      <span className="user-image-fallback" role="img" aria-label={`${label}，图片暂不可用`}>
+        <IconImage size={14} />
+        <span className="user-image-fallback-name">{label}</span>
+        <span className="user-image-fallback-tag">图片暂不可用</span>
+      </span>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      className="user-image-thumb-btn"
+      onClick={() => onOpenImage({ src: resolvedSrc, alt: label, caption: label })}
+      aria-label={`查看上传图片：${label}`}
+      title={label}
+    >
+      <img
+        src={resolvedSrc}
+        alt={label}
+        className="user-image-thumb"
+        loading="lazy"
+        onError={() => setFailed(true)}
+      />
+    </button>
+  );
+}
+
+function MessageItem({
+  entry,
+  conversationId,
+  onOpenImage,
+}: {
+  entry: TranscriptEntry;
+  conversationId: string;
+  onOpenImage: (image: LightboxImage) => void;
+}) {
   const timeText = formatClockTime(entry.createdAt);
 
   if (entry.role === 'user') {
+    const userImages = entry.images ?? [];
+    const hasText = Boolean(entry.content && entry.content.trim().length > 0);
     return (
       <div className="msg-row msg-row-user">
         <div className="user-bubble">
-          <div className="msg-user-text">{entry.content}</div>
+          {userImages.length > 0 && (
+            <div className={`user-images-grid ${userImages.length > 1 ? 'is-multi' : ''}`}>
+              {userImages.map((img, i) => (
+                <UserImageThumb
+                  key={`${entry.stepIndex}-uimg-${i}-${img.src}`}
+                  image={img}
+                  conversationId={conversationId}
+                  onOpenImage={onOpenImage}
+                />
+              ))}
+            </div>
+          )}
+          {hasText && <div className="msg-user-text">{entry.content}</div>}
           <div className="user-meta">
             {entry.viaMobile && (
               <span className="via-mobile-chip">
@@ -233,7 +312,11 @@ function MessageItem({ entry }: { entry: TranscriptEntry }) {
         )}
 
         {entry.content && entry.content.trim().length > 0 && (
-          <MarkdownView content={entry.content} />
+          <MarkdownView
+            content={entry.content}
+            conversationId={conversationId}
+            onOpenImage={onOpenImage}
+          />
         )}
 
         {entry.error && (
@@ -276,6 +359,7 @@ export function ChatTab({
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const [hasUnreadBelow, setHasUnreadBelow] = useState(false);
+  const [lightboxImage, setLightboxImage] = useState<LightboxImage | null>(null);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -306,6 +390,7 @@ export function ChatTab({
     nearBottomRef.current = true;
     setHasUnreadBelow(false);
     setSendError(null);
+    setLightboxImage(null);
   }, [conversationId]);
 
   const scrollToBottom = useCallback((behavior: ScrollBehavior = 'smooth') => {
@@ -454,7 +539,12 @@ export function ChatTab({
             </div>
           ) : (
             entries.map((entry) => (
-              <MessageItem key={`${entry.stepIndex}-${entry.role}`} entry={entry} />
+              <MessageItem
+                key={`${entry.stepIndex}-${entry.role}`}
+                entry={entry}
+                conversationId={conversationId}
+                onOpenImage={setLightboxImage}
+              />
             ))
           )}
 
@@ -541,6 +631,7 @@ export function ChatTab({
           )}
         </div>
       </footer>
+      <ImageLightbox image={lightboxImage} onClose={() => setLightboxImage(null)} />
     </div>
   );
 }

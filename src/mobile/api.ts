@@ -277,6 +277,7 @@ export async function listConversations(params?: {
   projectId?: string;
   pageSize?: number;
   pageToken?: string;
+  signal?: AbortSignal;
 }): Promise<ListConversationsResponse> {
   const qs = new URLSearchParams();
   if (params?.projectId) qs.set('projectId', params.projectId);
@@ -285,7 +286,9 @@ export async function listConversations(params?: {
   const query = qs.toString();
   const url = query ? `${MOBILE_ROUTES.CONVERSATIONS}?${query}` : MOBILE_ROUTES.CONVERSATIONS;
 
-  const data = await requestJson<ListConversationsResponse | ConversationSummary[]>(url);
+  const data = await requestJson<ListConversationsResponse | ConversationSummary[]>(url, {
+    signal: params?.signal,
+  });
   if (Array.isArray(data)) {
     return { conversations: data };
   }

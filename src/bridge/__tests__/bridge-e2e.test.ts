@@ -6,12 +6,14 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { request as httpRequest } from 'node:http';
+import { createServer as createHttpServer, request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { WebSocket } from 'ws';
 import {
   CONTROL_AUTH_HEADER,
@@ -23,6 +25,7 @@ import {
   ENV_ALLOW_LOOPBACK,
   MOBILE_MESSAGE_TITLE,
   MOBILE_ROUTES,
+  mobileRouteHelpers,
   SESSION_COOKIE_NAME,
   WS_CLOSE_CODES,
   WS_PATH,
@@ -40,10 +43,12 @@ import type {
   WsServerEvent,
 } from '../../shared/types.js';
 import type {
+  ListConversationsOptions,
   SessionBackend,
   TranscriptSubscriptionListener,
   TranscriptUpdateEvent,
 } from '../backends/types.js';
+import { createDesktopSyncBackend } from '../backends/desktop-sync.js';
 import { ControlApiServer } from '../control-api.js';
 import {
   mapBackendError,
@@ -56,6 +61,7 @@ interface RawHttpResult {
   status: number;
   headers: Record<string, string | string[] | undefined>;
   body: string;
+  bodyBuffer: Buffer;
 }
 
 function rawHttp(options: {
@@ -78,10 +84,12 @@ function rawHttp(options: {
         const chunks: Buffer[] = [];
         res.on('data', (c: Buffer) => chunks.push(c));
         res.on('end', () => {
+          const bodyBuffer = Buffer.concat(chunks);
           resolve({
             status: res.statusCode ?? 0,
             headers: res.headers,
-            body: Buffer.concat(chunks).toString('utf8'),
+            body: bodyBuffer.toString('utf8'),
+            bodyBuffer,
           });
         });
       },
@@ -97,6 +105,7 @@ function rawHttp(options: {
 function createMockBackend() {
   const sentMessages: Array<{ conversationId: string; content: string; title?: string }> = [];
   const createdConversations: CreateConversationRequest[] = [];
+  const listConversationsCalls: ListConversationsOptions[] = [];
   const listeners = new Map<string, Set<TranscriptSubscriptionListener>>();
 
   const sampleConv: ConversationSummary = {
@@ -141,7 +150,8 @@ function createMockBackend() {
         },
       ];
     },
-    async listConversations() {
+    async listConversations(options) {
+      listConversationsCalls.push(options ?? {});
       return { conversations: [sampleConv] };
     },
     async getConversation(id) {
@@ -225,6 +235,11 @@ function createMockBackend() {
         encoding: 'utf8',
       };
     },
+    async readMedia() {
+      const err = new Error('Media file not found') as Error & { code: string };
+      err.code = 'NOT_FOUND';
+      throw err;
+    },
     async getGitDiff(projectId) {
       if (projectId === 'outside-of-project') {
         throw new Error('Project not found: outside-of-project');
@@ -264,7 +279,7 @@ function createMockBackend() {
     }
   }
 
-  return { backend, sentMessages, createdConversations, emitTranscript };
+  return { backend, sentMessages, createdConversations, listConversationsCalls, emitTranscript };
 }
 
 function nextWsMessage(ws: WebSocket): Promise<WsServerEvent> {
@@ -286,7 +301,8 @@ describe('bridge end-to-end: Control API + Mobile HTTP/WS security + pairing + l
     writeFileSync(join(mobileUiDir, 'index.html'), '<!doctype html><html><body>PWA</body></html>');
     writeFileSync(join(mobileUiDir, 'assets', 'app.js'), 'console.log("ok");');
 
-    const { backend, sentMessages, createdConversations, emitTranscript } = createMockBackend();
+    const { backend, sentMessages, createdConversations, listConversationsCalls, emitTranscript } =
+      createMockBackend();
     const controller = new BridgeController({
       dataDir,
       backend,
@@ -513,6 +529,35 @@ describe('bridge end-to-end: Control API + Mobile HTTP/WS security + pairing + l
       });
       assert.equal(artifactTraversalRes.status, 403);
       assert.equal(JSON.parse(artifactTraversalRes.body).code, 'FORBIDDEN');
+
+      // Query forwarding & clamping on GET /api/conversations
+      listConversationsCalls.length = 0;
+      const filteredListRes = await rawHttp({
+        port: localPort,
+        path: '/api/conversations?projectId=%20proj-1%20&pageSize=250&pageToken=tok-9&includeArchived=true',
+        headers: { Host: host, Cookie: cookiePair },
+      });
+      assert.equal(filteredListRes.status, 200);
+      assert.deepEqual(listConversationsCalls[0], {
+        projectId: 'proj-1',
+        pageSize: 100,
+        pageToken: 'tok-9',
+        includeArchived: true,
+      });
+
+      listConversationsCalls.length = 0;
+      const defaultListRes = await rawHttp({
+        port: localPort,
+        path: '/api/conversations?projectId=%20%20',
+        headers: { Host: host, Cookie: cookiePair },
+      });
+      assert.equal(defaultListRes.status, 200);
+      assert.deepEqual(listConversationsCalls[0], {
+        projectId: undefined,
+        pageSize: 50,
+        pageToken: undefined,
+        includeArchived: false,
+      });
 
       // Mutating route WITHOUT CSRF header -> 403 INVALID_CSRF.
       const noCsrf = await rawHttp({
@@ -995,5 +1040,292 @@ describe('bridge end-to-end: Control API + Mobile HTTP/WS security + pairing + l
     );
     assert.equal(normalizeOriginForComparison('https://host.tail.ts.net:443/evil'), null);
     assert.equal(normalizeOriginForComparison('null'), null);
+  });
+
+  it('streams local images via GET /api/conversations/:id/media and forwards projectId filtering end-to-end with DesktopSyncBackend', async () => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'agy-media-e2e-'));
+    const dataDir = join(tmpRoot, 'data');
+    const mobileUiDir = join(tmpRoot, 'mobile-ui');
+    const appDataDir = join(tmpRoot, 'antigravity');
+    const configDir = join(tmpRoot, 'config');
+    const projectDir = join(tmpRoot, 'workspace-proj');
+    const otherProjDir = join(tmpRoot, 'other-proj');
+    const convId = 'conv-media-001';
+    const subagentConvId = 'conv-subagent-002';
+    const projId = 'proj-alpha-001';
+    const otherProjId = 'proj-beta-002';
+    const lsCsrf = 'ls-csrf-secret';
+
+    mkdirSync(mobileUiDir, { recursive: true });
+    writeFileSync(join(mobileUiDir, 'index.html'), '<!doctype html><html><body>PWA</body></html>');
+    mkdirSync(join(configDir, 'projects'), { recursive: true });
+    mkdirSync(join(appDataDir, 'brain', convId, 'scratch'), { recursive: true });
+    mkdirSync(join(appDataDir, 'brain', convId, '.user_uploaded'), { recursive: true });
+    mkdirSync(join(appDataDir, 'brain', convId, '.system_generated', 'logs'), { recursive: true });
+    mkdirSync(join(appDataDir, 'brain', subagentConvId), { recursive: true });
+    mkdirSync(join(projectDir, 'assets'), { recursive: true });
+    mkdirSync(join(otherProjDir, 'assets'), { recursive: true });
+
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x11, 0x22]);
+    const webpBytes = Buffer.from('RIFF\x0c\x00\x00\x00WEBP');
+    const svgText = '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>';
+    const outsidePng = join(tmpRoot, 'outside.png');
+    writeFileSync(outsidePng, pngBytes);
+    writeFileSync(join(appDataDir, 'brain', convId, 'reply shot.png'), pngBytes);
+    writeFileSync(join(appDataDir, 'brain', convId, 'scratch', 'draft.png'), pngBytes);
+    writeFileSync(join(appDataDir, 'brain', convId, '.user_uploaded', 'upload.jpg'), Buffer.from([0xff, 0xd8, 0xff]));
+    writeFileSync(join(appDataDir, 'brain', convId, 'notes.json'), '{"secret":true}');
+    writeFileSync(join(appDataDir, 'brain', subagentConvId, 'worker.webp'), webpBytes);
+    writeFileSync(join(projectDir, 'assets', 'arch.svg'), svgText);
+    writeFileSync(join(projectDir, 'assets', 'code.ts'), 'export const secret = 1;');
+    writeFileSync(join(otherProjDir, 'assets', 'other.png'), pngBytes);
+    symlinkSync(outsidePng, join(appDataDir, 'brain', convId, 'symlink-escape.png'));
+
+    writeFileSync(
+      join(configDir, 'projects', `${projId}.json`),
+      JSON.stringify({
+        id: projId,
+        name: 'Alpha Project',
+        projectResources: {
+          resources: [{ folderUri: pathToFileURL(projectDir).toString() }],
+        },
+      }),
+    );
+    writeFileSync(
+      join(configDir, 'projects', `${otherProjId}.json`),
+      JSON.stringify({
+        id: otherProjId,
+        name: 'Beta Project',
+        projectResources: {
+          resources: [{ folderUri: pathToFileURL(otherProjDir).toString() }],
+        },
+      }),
+    );
+
+    const lsServer = createHttpServer((req, res) => {
+      if (req.headers['x-antigravity-csrf-token'] !== lsCsrf) {
+        res.writeHead(403);
+        res.end();
+        return;
+      }
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as Record<string, unknown>;
+        if (req.url === '/product.v1.ConversationService/GetConversation') {
+          if (body.conversationId === convId) {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                id: convId,
+                metadata: { projectId: projId, createTime: '2026-12-08T00:00:00Z' },
+                annotations: { title: 'Media Conv' },
+                state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-08T00:01:00Z' },
+              }),
+            );
+            return;
+          }
+          res.writeHead(404);
+          res.end();
+          return;
+        }
+        if (req.url === '/product.v1.ConversationService/ListConversations') {
+          const items = [
+            {
+              id: convId,
+              metadata: { projectId: projId, createTime: '2026-12-08T00:00:00Z' },
+              annotations: { title: 'Alpha Chat' },
+              state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-08T00:01:00Z' },
+            },
+            {
+              id: 'conv-beta-003',
+              metadata: { projectId: otherProjId, createTime: '2026-12-08T00:00:00Z' },
+              annotations: { title: 'Beta Chat' },
+              state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-08T00:02:00Z' },
+            },
+          ];
+          const filtered =
+            typeof body.projectId === 'string' && body.projectId
+              ? items.filter((c) => c.metadata.projectId === body.projectId)
+              : items;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ conversations: filtered, nextPageToken: 'next-tok' }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+
+    await new Promise<void>((resolveListen) => lsServer.listen(0, '127.0.0.1', () => resolveListen()));
+    const lsAddr = lsServer.address();
+    assert.ok(lsAddr && typeof lsAddr === 'object');
+
+    const backend = createDesktopSyncBackend({
+      lsAddress: `127.0.0.1:${lsAddr.port}`,
+      csrfToken: lsCsrf,
+      appDataDir,
+      configDir,
+    });
+    const controller = new BridgeController({
+      dataDir,
+      backend,
+      mobileUiDir,
+      env: { ...process.env, [ENV_ALLOW_LOOPBACK]: '1' },
+      detectTailscaleFn: async () => ({
+        available: false,
+        binaryPath: null,
+        dnsName: null,
+        nodeName: null,
+        tailscaleIp: null,
+        certDomains: [],
+        error: null,
+      }),
+    });
+
+    try {
+      const started = await controller.start({ mode: 'loopback' });
+      assert.ok(started.transport);
+      assert.ok(started.pairing);
+      const { localPort, host, origin } = started.transport;
+      const pairCode = started.pairing.pairUrl.split('#c=')[1] ?? '';
+
+      const pairRes = await rawHttp({
+        port: localPort,
+        method: 'POST',
+        path: MOBILE_ROUTES.PAIR_EXCHANGE,
+        headers: { Host: host, Origin: origin, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: pairCode }),
+      });
+      assert.equal(pairRes.status, 200);
+      const setCookieRaw = pairRes.headers['set-cookie'];
+      const cookiePair = (Array.isArray(setCookieRaw) ? setCookieRaw[0] ?? '' : setCookieRaw ?? '').split(';')[0] ?? '';
+
+      // 1. Server-side project filtering over real HTTP -> DesktopSyncBackend -> mock LS
+      const betaListRes = await rawHttp({
+        port: localPort,
+        path: `/api/conversations?projectId=${encodeURIComponent(otherProjId)}&pageSize=50`,
+        headers: { Host: host, Cookie: cookiePair },
+      });
+      assert.equal(betaListRes.status, 200);
+      const betaJson = JSON.parse(betaListRes.body) as MobileApiResponse<{
+        conversations: ConversationSummary[];
+        nextPageToken?: string;
+      }>;
+      assert.equal(betaJson.ok, true);
+      if (betaJson.ok) {
+        assert.equal(betaJson.data.conversations.length, 1);
+        assert.equal(betaJson.data.conversations[0]?.id, 'conv-beta-003');
+        assert.equal(betaJson.data.conversations[0]?.projectName, 'Beta Project');
+        assert.equal(betaJson.data.nextPageToken, 'next-tok');
+      }
+
+      // 2. Unauthenticated media request -> 401; wrong Host -> 421
+      const brainShotAbs = join(appDataDir, 'brain', convId, 'reply shot.png');
+      const unauthMedia = await rawHttp({
+        port: localPort,
+        path: mobileRouteHelpers.conversationMedia(convId, brainShotAbs),
+        headers: { Host: host },
+      });
+      assert.equal(unauthMedia.status, 401);
+
+      const badHostMedia = await rawHttp({
+        port: localPort,
+        path: mobileRouteHelpers.conversationMedia(convId, brainShotAbs),
+        headers: { Host: 'evil.example', Cookie: cookiePair },
+      });
+      assert.equal(badHostMedia.status, 421);
+
+      // 3. file:// URI, absolute path, relative filename, subagent brain image -> 200 with exact bytes & headers
+      for (const [label, src, expectedType, expectedBuf] of [
+        ['file:// URI', pathToFileURL(brainShotAbs).toString(), 'image/png', pngBytes],
+        ['absolute path', brainShotAbs, 'image/png', pngBytes],
+        ['relative filename', 'reply shot.png', 'image/png', pngBytes],
+        ['scratch relative', 'draft.png', 'image/png', pngBytes],
+        ['user_uploaded relative', 'upload.jpg', 'image/jpeg', Buffer.from([0xff, 0xd8, 0xff])],
+        [
+          'subagent brain image',
+          join(appDataDir, 'brain', subagentConvId, 'worker.webp'),
+          'image/webp',
+          webpBytes,
+        ],
+      ] as const) {
+        const res = await rawHttp({
+          port: localPort,
+          path: mobileRouteHelpers.conversationMedia(convId, src),
+          headers: { Host: host, Cookie: cookiePair },
+        });
+        assert.equal(res.status, 200, `Expected 200 for ${label}, got ${res.status}: ${res.body}`);
+        assert.equal(res.headers['content-type'], expectedType);
+        assert.equal(res.headers['content-length'], String(expectedBuf.length));
+        assert.equal(res.headers['x-content-type-options'], 'nosniff');
+        assert.equal(res.headers['cache-control'], 'private, max-age=300');
+        assert.equal(res.headers['content-security-policy'], undefined);
+        assert.deepEqual(res.bodyBuffer, expectedBuf);
+      }
+
+      // 4. HEAD request returns 200 with headers & empty body
+      const headRes = await rawHttp({
+        port: localPort,
+        method: 'HEAD',
+        path: mobileRouteHelpers.conversationMedia(convId, 'reply shot.png'),
+        headers: { Host: host, Cookie: cookiePair },
+      });
+      assert.equal(headRes.status, 200);
+      assert.equal(headRes.headers['content-type'], 'image/png');
+      assert.equal(headRes.headers['content-length'], String(pngBytes.length));
+      assert.equal(headRes.bodyBuffer.length, 0);
+
+      // 5. Project folder SVG gets strict CSP sandbox header
+      const svgRes = await rawHttp({
+        port: localPort,
+        path: mobileRouteHelpers.conversationMedia(convId, join(projectDir, 'assets', 'arch.svg')),
+        headers: { Host: host, Cookie: cookiePair },
+      });
+      assert.equal(svgRes.status, 200);
+      assert.equal(svgRes.headers['content-type'], 'image/svg+xml');
+      assert.equal(svgRes.headers['content-security-policy'], "default-src 'none'; sandbox");
+      assert.equal(svgRes.body, svgText);
+
+      // 6. Security rejections -> 403 FORBIDDEN (traversal, symlink escape, non-image .ts/.json, other project)
+      for (const [label, badSrc] of [
+        ['relative traversal', '../outside.png'],
+        ['deep traversal', '../../outside.png'],
+        ['symlink escape', 'symlink-escape.png'],
+        ['non-image json', 'notes.json'],
+        ['non-image ts', join(projectDir, 'assets', 'code.ts')],
+        ['other project image', join(otherProjDir, 'assets', 'other.png')],
+      ] as const) {
+        const res = await rawHttp({
+          port: localPort,
+          path: mobileRouteHelpers.conversationMedia(convId, badSrc),
+          headers: { Host: host, Cookie: cookiePair },
+        });
+        assert.equal(res.status, 403, `Expected 403 for ${label}, got ${res.status}: ${res.body}`);
+        assert.equal(JSON.parse(res.body).code, 'FORBIDDEN');
+      }
+
+      // 7. Missing image inside allowed dir -> 404 NOT_FOUND; missing src param -> 400 INVALID_QUERY
+      const missingRes = await rawHttp({
+        port: localPort,
+        path: mobileRouteHelpers.conversationMedia(convId, 'missing.png'),
+        headers: { Host: host, Cookie: cookiePair },
+      });
+      assert.equal(missingRes.status, 404);
+      assert.equal(JSON.parse(missingRes.body).code, 'NOT_FOUND');
+
+      const noSrcRes = await rawHttp({
+        port: localPort,
+        path: `/api/conversations/${encodeURIComponent(convId)}/media`,
+        headers: { Host: host, Cookie: cookiePair },
+      });
+      assert.equal(noSrcRes.status, 400);
+      assert.equal(JSON.parse(noSrcRes.body).code, 'INVALID_QUERY');
+    } finally {
+      await controller.dispose();
+      await backend.dispose?.();
+      await new Promise<void>((resolveClose) => lsServer.close(() => resolveClose()));
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });

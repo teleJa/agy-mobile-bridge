@@ -181,6 +181,11 @@ export interface TranscriptTokenUsage {
   thinkingTokens?: number;
 }
 
+export interface TranscriptImage {
+  src: string;
+  alt?: string;
+}
+
 export interface TranscriptEntry {
   stepIndex: number;
   type: TranscriptEntryType;
@@ -194,6 +199,8 @@ export interface TranscriptEntry {
   rawContent?: string;
   /** True when the entry originated from Mobile Connect (`agentapi send-message`). */
   viaMobile?: boolean;
+  /** Local image attachments extracted from `<ADDITIONAL_METADATA>` (e.g. user-uploaded photos). */
+  images?: TranscriptImage[];
   thinking?: string;
   model?: string;
   toolCalls?: TranscriptToolCall[];

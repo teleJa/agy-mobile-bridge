@@ -92,6 +92,7 @@ export const MOBILE_ROUTES = {
   CONVERSATION_MESSAGES: '/api/conversations/:id/messages',
   CONVERSATION_ARTIFACTS: '/api/conversations/:id/artifacts',
   CONVERSATION_ARTIFACT_CONTENT: '/api/conversations/:id/artifacts/content',
+  CONVERSATION_MEDIA: '/api/conversations/:id/media',
   PROJECT_GIT_DIFF: '/api/projects/:id/git-diff',
   APP_UPDATE_LATEST: '/api/app-update/latest',
   APP_UPDATE_APK: '/api/app-update/apk',
@@ -108,6 +109,8 @@ export const mobileRouteHelpers = {
     `/api/conversations/${encodeURIComponent(id)}/artifacts`,
   conversationArtifactContent: (id: string, relativePath: string): string =>
     `/api/conversations/${encodeURIComponent(id)}/artifacts/content?path=${encodeURIComponent(relativePath)}`,
+  conversationMedia: (id: string, src: string): string =>
+    `/api/conversations/${encodeURIComponent(id)}/media?src=${encodeURIComponent(src)}`,
   projectGitDiff: (projectId: string): string =>
     `/api/projects/${encodeURIComponent(projectId)}/git-diff`,
 } as const;
@@ -153,6 +156,7 @@ export const SECURITY = {
   MAX_HTTP_BODY_BYTES: 256 * 1024,
   MAX_DIFF_BYTES: 256 * 1024,
   MAX_ARTIFACT_BYTES: 2 * 1024 * 1024,
+  MAX_MEDIA_BYTES: 20 * 1024 * 1024,
   AUDIT_MAX_BYTES: 5 * 1024 * 1024,
 } as const;
 

@@ -167,10 +167,15 @@ export function App() {
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [drawerFilterProjectId, setDrawerFilterProjectId] = useState('');
+  const [loadedFilterProjectId, setLoadedFilterProjectId] = useState<string | null>(null);
   const [nextPageToken, setNextPageToken] = useState<string | undefined>(undefined);
   const [listLoading, setListLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
+
+  const fetchSeqRef = useRef(0);
+  const listAbortRef = useRef<AbortController | null>(null);
+  const drawerFilterProjectIdRef = useRef('');
 
   // Zero-modal New Chat draft preferences
   const [draftModelOverride, setDraftModelOverride] = useState<string | null>(null);
@@ -267,6 +272,17 @@ export function App() {
   const dropToUnpaired = useCallback(
     (kind: UnpairedNoticeKind, message?: string | null) => {
       wsRef.current?.stop();
+      fetchSeqRef.current += 1;
+      listAbortRef.current?.abort();
+      listAbortRef.current = null;
+      drawerFilterProjectIdRef.current = '';
+      setDrawerFilterProjectId('');
+      setLoadedFilterProjectId(null);
+      setConversations([]);
+      setNextPageToken(undefined);
+      setListLoading(false);
+      setLoadingMore(false);
+      setListError(null);
       setCsrfToken(null);
       setSession(null);
       setOverlay(null);
@@ -354,37 +370,75 @@ export function App() {
     void checkSession();
   }, [initialBootstrap.isPairRoute, checkSession]);
 
-  // Load projects & conversations once authenticated
-  const refreshHomeData = useCallback(
-    async (projectIdOverride?: string) => {
-      const targetProject =
-        projectIdOverride !== undefined ? projectIdOverride : drawerFilterProjectId;
+  // Load projects & conversations from server (guarded by monotonic fetchSeqRef + AbortController)
+  const fetchDrawerConversations = useCallback(
+    async (projectId: string, options?: { refreshProjects?: boolean }) => {
+      const seq = ++fetchSeqRef.current;
+      listAbortRef.current?.abort();
+      const controller = new AbortController();
+      listAbortRef.current = controller;
+
       setListLoading(true);
+      setLoadingMore(false);
       setListError(null);
+      setNextPageToken(undefined);
+
       try {
-        const [projList, convPage] = await Promise.all([
-          listProjects(),
-          listConversations({
-            projectId: targetProject || undefined,
-            pageSize: 40,
-          }),
-        ]);
-        setProjects(projList);
-        setConversations(convPage.conversations);
-        setNextPageToken(convPage.nextPageToken);
+        if (options?.refreshProjects) {
+          const [projList, convPage] = await Promise.all([
+            listProjects(),
+            listConversations({
+              projectId: projectId || undefined,
+              pageSize: 50,
+              signal: controller.signal,
+            }),
+          ]);
+          if (seq !== fetchSeqRef.current) return;
+          setProjects(projList);
+          setConversations(convPage.conversations);
+          setLoadedFilterProjectId(projectId);
+          setNextPageToken(convPage.nextPageToken);
+        } else {
+          const convPage = await listConversations({
+            projectId: projectId || undefined,
+            pageSize: 50,
+            signal: controller.signal,
+          });
+          if (seq !== fetchSeqRef.current) return;
+          setConversations(convPage.conversations);
+          setLoadedFilterProjectId(projectId);
+          setNextPageToken(convPage.nextPageToken);
+        }
       } catch (err) {
+        if (seq !== fetchSeqRef.current) return;
+        if (err instanceof DOMException && err.name === 'AbortError') return;
         setListError(getFriendlyErrorMessage(err));
       } finally {
-        setListLoading(false);
+        if (seq === fetchSeqRef.current) {
+          setListLoading(false);
+        }
       }
     },
-    [drawerFilterProjectId],
+    [],
   );
 
   useEffect(() => {
-    if (authStatus !== 'authenticated') return;
-    void refreshHomeData();
-  }, [authStatus, refreshHomeData]);
+    if (authStatus !== 'authenticated') {
+      fetchSeqRef.current += 1;
+      listAbortRef.current?.abort();
+      listAbortRef.current = null;
+      return;
+    }
+    void fetchDrawerConversations(drawerFilterProjectIdRef.current, {
+      refreshProjects: true,
+    });
+  }, [authStatus, fetchDrawerConversations]);
+
+  useEffect(() => {
+    return () => {
+      listAbortRef.current?.abort();
+    };
+  }, []);
 
   // Keep draftProjectId valid if a previously saved project no longer exists
   useEffect(() => {
@@ -395,20 +449,34 @@ export function App() {
     }
   }, [draftProjectId, projects]);
 
-  const handleSelectDrawerFilterProject = useCallback((projectId: string) => {
-    setDrawerFilterProjectId(projectId);
-    setNextPageToken(undefined);
-  }, []);
+  const handleSelectProjectFilter = useCallback(
+    (projectId: string) => {
+      drawerFilterProjectIdRef.current = projectId;
+      setDrawerFilterProjectId(projectId);
+      void fetchDrawerConversations(projectId);
+    },
+    [fetchDrawerConversations],
+  );
+
+  const handleRefreshDrawer = useCallback(() => {
+    void fetchDrawerConversations(drawerFilterProjectIdRef.current, {
+      refreshProjects: true,
+    });
+  }, [fetchDrawerConversations]);
 
   const handleLoadMore = useCallback(async () => {
-    if (!nextPageToken || loadingMore) return;
+    if (!nextPageToken || loadingMore || listLoading) return;
+    const seq = fetchSeqRef.current;
+    const activeProject = drawerFilterProjectIdRef.current;
     setLoadingMore(true);
+    setListError(null);
     try {
       const page = await listConversations({
-        projectId: drawerFilterProjectId || undefined,
-        pageSize: 40,
+        projectId: activeProject || undefined,
+        pageSize: 50,
         pageToken: nextPageToken,
       });
+      if (seq !== fetchSeqRef.current) return;
       setConversations((prev) => {
         const seen = new Set(prev.map((c) => c.id));
         const merged = [...prev];
@@ -421,11 +489,14 @@ export function App() {
       });
       setNextPageToken(page.nextPageToken);
     } catch (err) {
+      if (seq !== fetchSeqRef.current) return;
       setListError(getFriendlyErrorMessage(err));
     } finally {
-      setLoadingMore(false);
+      if (seq === fetchSeqRef.current) {
+        setLoadingMore(false);
+      }
     }
-  }, [loadingMore, nextPageToken, drawerFilterProjectId]);
+  }, [listLoading, loadingMore, nextPageToken]);
 
   // Handle incoming WS events — including live defaultModel & defaultProjectMode sync
   const handleWsEvent = useCallback((evt: WsServerEvent) => {
@@ -604,7 +675,10 @@ export function App() {
       if (session?.defaultProjectMode === 'remember_last') {
         saveLastProjectId(draftProjectId);
       }
-      setConversations((prev) => [conv, ...prev.filter((c) => c.id !== conv.id)]);
+      const activeFilter = drawerFilterProjectIdRef.current;
+      if (!activeFilter || conv.projectId === activeFilter) {
+        setConversations((prev) => [conv, ...prev.filter((c) => c.id !== conv.id)]);
+      }
       setOptimisticPrompt({
         conversationId: conv.id,
         prompt: meta.prompt,
@@ -851,6 +925,7 @@ export function App() {
         conversations={conversations}
         activeConversationId={activeConversationId}
         filterProjectId={drawerFilterProjectId}
+        loadedFilterProjectId={loadedFilterProjectId}
         defaultModel={session.defaultModel}
         themeMode={themeMode}
         wsStatus={wsStatus}
@@ -861,8 +936,8 @@ export function App() {
         onClose={() => setOverlay(null)}
         onNewChat={handleStartNewChat}
         onOpenConversation={handleOpenConversation}
-        onSelectFilterProject={handleSelectDrawerFilterProject}
-        onRefresh={() => void refreshHomeData()}
+        onSelectProjectFilter={handleSelectProjectFilter}
+        onRefresh={handleRefreshDrawer}
         onLoadMore={() => void handleLoadMore()}
         onOpenSettings={() => openOverlay('settings')}
         onCycleTheme={handleCycleTheme}

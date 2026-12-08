@@ -73,6 +73,9 @@ function createMinimalBackend(): SessionBackend {
     async readArtifact() {
       throw new Error('not implemented');
     },
+    async readMedia() {
+      throw new Error('not implemented');
+    },
     async getGitDiff() {
       throw new Error('not implemented');
     },

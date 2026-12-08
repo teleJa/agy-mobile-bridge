@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   rmSync,
   symlinkSync,
+  truncateSync,
   writeFileSync,
 } from 'node:fs';
 import http from 'node:http';
@@ -16,6 +17,7 @@ import { pathToFileURL } from 'node:url';
 import {
   createDesktopSyncBackend,
   DESKTOP_SYNC_CAPABILITIES,
+  extractUploadedImages,
   parseTranscriptJsonl,
   parseTranscriptLine,
   safeResolveArtifactPath,
@@ -40,7 +42,56 @@ describe('desktop-sync transcript parsing (empirical Stage 1 formats)', () => {
     assert.equal(entry.type, 'USER_INPUT');
     assert.equal(entry.role, 'user');
     assert.equal(entry.content, 'Reply with only OK');
+    assert.equal(entry.images, undefined);
     assert.ok(entry.rawContent?.includes('<ADDITIONAL_METADATA>'));
+  });
+
+  it('extracts single and multiple user-uploaded image paths from USER_INPUT <ADDITIONAL_METADATA>', () => {
+    const singleLine = JSON.stringify({
+      step_index: 5,
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      status: 'DONE',
+      created_at: '2026-12-08T07:19:07Z',
+      content: [
+        '<USER_REQUEST>',
+        'Please inspect this screenshot.',
+        '</USER_REQUEST>',
+        '<ADDITIONAL_METADATA>',
+        'The current local time is: 2026-12-08T15:19:07+08:00.',
+        '',
+        'The user has uploaded 1 image(s):',
+        '- /workspace/brain/conv-demo/.user_uploaded/media_001.jpg',
+        'You can embed this image in an artifact if you need the USER to review it.',
+        '</ADDITIONAL_METADATA>',
+      ].join('\n'),
+    });
+    const singleEntry = parseTranscriptLine(singleLine);
+    assert.ok(singleEntry);
+    assert.equal(singleEntry.content, 'Please inspect this screenshot.');
+    assert.deepEqual(singleEntry.images, [
+      {
+        src: '/workspace/brain/conv-demo/.user_uploaded/media_001.jpg',
+        alt: 'media_001.jpg',
+      },
+    ]);
+
+    const multiRaw = [
+      '<USER_REQUEST>\nCompare both frames\n</USER_REQUEST>',
+      '<ADDITIONAL_METADATA>',
+      'The user has uploaded 2 image(s):',
+      '- /workspace/brain/conv-demo/.user_uploaded/frame_a.png',
+      '- /workspace/brain/conv-demo/.user_uploaded/frame_b.webp',
+      '- /workspace/brain/conv-demo/.user_uploaded/frame_a.png',
+      '- /workspace/brain/conv-demo/.user_uploaded/ignored.txt',
+      'You can embed these images in an artifact if you need the USER to review them.',
+      '</ADDITIONAL_METADATA>',
+    ].join('\n');
+    const extracted = extractUploadedImages(multiRaw);
+    assert.deepEqual(extracted, [
+      { src: '/workspace/brain/conv-demo/.user_uploaded/frame_a.png', alt: 'frame_a.png' },
+      { src: '/workspace/brain/conv-demo/.user_uploaded/frame_b.webp', alt: 'frame_b.webp' },
+    ]);
   });
 
   it('normalizes Mobile Connect SYSTEM_MESSAGE into user role with viaMobile=true', () => {
@@ -157,28 +208,40 @@ describe('desktop-sync backend end-to-end with temp fixtures & mock LS', () => {
   let appDataDir: string;
   let configDir: string;
   let gitRepoDir: string;
+  let otherProjectDir: string;
   let outsideSecretFile: string;
+  let outsideImageFile: string;
   let mockServer: http.Server;
   let lsAddress: string;
   const csrfToken = 'test-csrf-token-123';
   const convId = '11111111-2222-3333-4444-555555555555';
+  const subagentConvId = '22222222-3333-4444-5555-666666666666';
+  const otherProjectConvId = '33333333-4444-5555-6666-777777777777';
   const projectId = 'proj-test-001';
+  const otherProjectId = 'proj-other-002';
   let mockRunState = 'RUN_STATE_IDLE';
+  const recordedListCalls: Array<Record<string, unknown>> = [];
 
   before(async () => {
     rootTmp = mkdtempSync(join(tmpdir(), 'agy-desktop-sync-test-'));
     appDataDir = join(rootTmp, 'antigravity');
     configDir = join(rootTmp, 'config');
     gitRepoDir = join(rootTmp, 'sample-repo');
+    otherProjectDir = join(rootTmp, 'other-repo');
     outsideSecretFile = join(rootTmp, 'outside-secret.txt');
+    outsideImageFile = join(rootTmp, 'outside-secret.png');
 
     mkdirSync(join(configDir, 'projects'), { recursive: true });
     mkdirSync(join(appDataDir, 'brain', convId, '.system_generated', 'logs'), {
       recursive: true,
     });
     mkdirSync(join(appDataDir, 'brain', convId, 'scratch'), { recursive: true });
-    mkdirSync(gitRepoDir, { recursive: true });
+    mkdirSync(join(appDataDir, 'brain', convId, '.user_uploaded'), { recursive: true });
+    mkdirSync(join(appDataDir, 'brain', subagentConvId), { recursive: true });
+    mkdirSync(join(gitRepoDir, 'docs'), { recursive: true });
+    mkdirSync(join(otherProjectDir, 'docs'), { recursive: true });
     writeFileSync(outsideSecretFile, 'TOP_SECRET_OUTSIDE');
+    writeFileSync(outsideImageFile, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
 
     // Create sample git repo with committed file + unstaged edit + untracked file
     execFileSync('git', ['init', '-b', 'main'], { cwd: gitRepoDir });
@@ -190,7 +253,7 @@ describe('desktop-sync backend end-to-end with temp fixtures & mock LS', () => {
     writeFileSync(join(gitRepoDir, 'hello.txt'), 'line 1\nline 2 modified\n');
     writeFileSync(join(gitRepoDir, 'untracked.txt'), 'new file\n');
 
-    // Project JSON
+    // Project JSONs
     writeFileSync(
       join(configDir, 'projects', `${projectId}.json`),
       JSON.stringify({
@@ -208,13 +271,49 @@ describe('desktop-sync backend end-to-end with temp fixtures & mock LS', () => {
         },
       }),
     );
+    writeFileSync(
+      join(configDir, 'projects', `${otherProjectId}.json`),
+      JSON.stringify({
+        id: otherProjectId,
+        name: 'Other Repo',
+        projectResources: {
+          resources: [
+            {
+              folderUri: pathToFileURL(otherProjectDir).toString(),
+            },
+          ],
+        },
+      }),
+    );
     // Corrupt project JSON should be skipped gracefully
     writeFileSync(join(configDir, 'projects', 'corrupt.json'), '{broken');
 
-    // Artifacts + symlink escape fixture
+    // Artifacts + media fixtures + symlink escape fixtures
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01]);
     writeFileSync(join(appDataDir, 'brain', convId, 'plan.md'), '# Plan\nHello world');
+    writeFileSync(join(appDataDir, 'brain', convId, 'reply shot.png'), pngBytes);
     writeFileSync(join(appDataDir, 'brain', convId, 'scratch', 'tmp.md'), 'hidden scratch');
+    writeFileSync(join(appDataDir, 'brain', convId, 'scratch', 'scratch-shot.png'), pngBytes);
+    writeFileSync(
+      join(appDataDir, 'brain', convId, '.user_uploaded', 'uploaded-photo.jpg'),
+      Buffer.from([0xff, 0xd8, 0xff, 0xe0]),
+    );
+    writeFileSync(
+      join(appDataDir, 'brain', subagentConvId, 'worker-shot.webp'),
+      Buffer.from('RIFF\x00\x00\x00\x00WEBP'),
+    );
+    writeFileSync(join(gitRepoDir, 'docs', 'diagram.svg'), '<svg xmlns="http://www.w3.org/2000/svg"></svg>');
+    writeFileSync(join(gitRepoDir, 'docs', 'source.ts'), 'export const x = 1;');
+    writeFileSync(join(otherProjectDir, 'docs', 'other-proj.png'), pngBytes);
+    writeFileSync(join(appDataDir, 'brain', convId, 'oversized.png'), '');
+    truncateSync(join(appDataDir, 'brain', convId, 'oversized.png'), 21 * 1024 * 1024);
+
     symlinkSync(outsideSecretFile, join(appDataDir, 'brain', convId, 'escape-link.md'));
+    symlinkSync(outsideImageFile, join(appDataDir, 'brain', convId, 'escape-img.png'));
+    symlinkSync(
+      join(appDataDir, 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl'),
+      join(appDataDir, 'brain', convId, 'sneaky-transcript.png'),
+    );
 
     // Initial transcript.jsonl + transcript_full.jsonl
     writeFileSync(
@@ -265,21 +364,48 @@ describe('desktop-sync backend end-to-end with temp fixtures & mock LS', () => {
           unknown
         >;
         if (req.url === '/product.v1.ConversationService/ListConversations') {
+          recordedListCalls.push(body);
+          const allConversations = [
+            {
+              id: convId,
+              metadata: { projectId, createTime: '2026-12-03T03:00:00Z' },
+              annotations: { title: 'Test Conv', pinned: true },
+              state: {
+                summary: 'Summary fallback',
+                runState: mockRunState,
+                updateTime: '2026-12-03T03:00:02Z',
+              },
+            },
+            {
+              id: otherProjectConvId,
+              metadata: { projectId: otherProjectId, createTime: '2026-12-03T02:00:00Z' },
+              annotations: { title: 'Other Project Conv' },
+              state: {
+                summary: 'Other project thread',
+                runState: 'RUN_STATE_IDLE',
+                updateTime: '2026-12-03T02:05:00Z',
+              },
+            },
+            {
+              id: '44444444-5555-6666-7777-888888888888',
+              metadata: { projectId: 'outside-of-project', createTime: '2026-12-03T01:00:00Z' },
+              annotations: { title: 'Standalone Conv' },
+              state: {
+                summary: 'Unassociated chat',
+                runState: 'RUN_STATE_IDLE',
+                updateTime: '2026-12-03T01:05:00Z',
+              },
+            },
+          ];
+          const filtered =
+            typeof body.projectId === 'string' && body.projectId
+              ? allConversations.filter((c) => c.metadata.projectId === body.projectId)
+              : allConversations;
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(
             JSON.stringify({
-              conversations: [
-                {
-                  id: convId,
-                  metadata: { projectId, createTime: '2026-12-03T03:00:00Z' },
-                  annotations: { title: 'Test Conv', pinned: true },
-                  state: {
-                    summary: 'Summary fallback',
-                    runState: mockRunState,
-                    updateTime: '2026-12-03T03:00:02Z',
-                  },
-                },
-              ],
+              conversations: filtered,
+              ...(body.pageToken === 'page-1' ? { nextPageToken: 'page-2' } : {}),
             }),
           );
           return;
@@ -341,14 +467,41 @@ describe('desktop-sync backend end-to-end with temp fixtures & mock LS', () => {
     assert.deepEqual(backend.capabilities, DESKTOP_SYNC_CAPABILITIES);
 
     const projects = await backend.listProjects();
-    assert.equal(projects.length, 1);
-    assert.equal(projects[0].id, projectId);
-    assert.equal(projects[0].folders[0].isGit, true);
+    assert.equal(projects.length, 2);
+    const sampleProj = projects.find((p) => p.id === projectId);
+    assert.ok(sampleProj);
+    assert.equal(sampleProj.folders[0].isGit, true);
 
     const list = await backend.listConversations();
-    assert.equal(list.conversations.length, 1);
+    assert.equal(list.conversations.length, 3);
     assert.equal(list.conversations[0].projectName, 'Sample Repo');
     assert.equal(list.conversations[0].pinned, true);
+    assert.equal(list.conversations[1].projectName, 'Other Repo');
+    assert.equal(list.conversations[2].projectName, '未归属项目');
+
+    // Filtered projectId forwarding, whitespace trimming, pageSize clamping, pagination
+    recordedListCalls.length = 0;
+    const filteredOther = await backend.listConversations({
+      projectId: `  ${otherProjectId}  `,
+      pageSize: 250,
+      pageToken: ' page-1 ',
+      includeArchived: true,
+    });
+    assert.equal(filteredOther.conversations.length, 1);
+    assert.equal(filteredOther.conversations[0].id, otherProjectConvId);
+    assert.equal(filteredOther.conversations[0].projectName, 'Other Repo');
+    assert.equal(filteredOther.nextPageToken, 'page-2');
+    assert.deepEqual(recordedListCalls[0], {
+      pageSize: 100,
+      includeArchived: true,
+      projectId: otherProjectId,
+      pageToken: 'page-1',
+    });
+
+    const filteredOutside = await backend.listConversations({ projectId: 'outside-of-project' });
+    assert.equal(filteredOutside.conversations.length, 1);
+    assert.equal(filteredOutside.conversations[0].projectId, 'outside-of-project');
+    assert.equal(filteredOutside.conversations[0].projectName, '未归属项目');
 
     const created = await backend.createConversation({
       projectId,
@@ -372,10 +525,9 @@ describe('desktop-sync backend end-to-end with temp fixtures & mock LS', () => {
     const brainDir = join(appDataDir, 'brain', convId);
 
     const list = await backend.listArtifacts(convId);
-    assert.deepEqual(
-      list.map((a) => a.relativePath),
-      ['plan.md'],
-    );
+    assert.ok(list.some((a) => a.relativePath === 'plan.md'));
+    assert.equal(list.some((a) => a.relativePath.includes('escape-link')), false);
+    assert.equal(list.some((a) => a.relativePath.includes('scratch')), false);
 
     const plan = await backend.readArtifact(convId, 'plan.md');
     assert.equal(plan.encoding, 'utf8');
@@ -386,6 +538,113 @@ describe('desktop-sync backend end-to-end with temp fixtures & mock LS', () => {
     assert.throws(() => safeResolveArtifactPath(brainDir, 'scratch/tmp.md'));
     assert.throws(() => safeResolveArtifactPath(brainDir, 'escape-link.md'));
     await assert.rejects(() => backend.readArtifact(convId, 'escape-link.md'));
+
+    await backend.dispose?.();
+  });
+
+  it('resolves allowed media images securely and blocks traversal, symlinks, non-images, and oversized files', async () => {
+    const backend = createDesktopSyncBackend({ lsAddress, csrfToken, appDataDir, configDir });
+
+    const brainShotAbs = join(appDataDir, 'brain', convId, 'reply shot.png');
+    const fromAbs = await backend.readMedia(convId, brainShotAbs);
+    assert.equal(fromAbs.mimeType, 'image/png');
+    assert.equal(fromAbs.fileName, 'reply shot.png');
+
+    // file:// URI with percent-encoded space
+    const fromFileUrl = await backend.readMedia(convId, pathToFileURL(brainShotAbs).toString());
+    assert.equal(fromFileUrl.mimeType, 'image/png');
+    assert.equal(fromFileUrl.fileName, 'reply shot.png');
+
+    // Relative filename in conv brain dir, scratch/, .user_uploaded/, and project folder
+    const fromRelBrain = await backend.readMedia(convId, 'reply shot.png');
+    assert.equal(fromRelBrain.fileName, 'reply shot.png');
+
+    const fromRelScratch = await backend.readMedia(convId, 'scratch-shot.png');
+    assert.equal(fromRelScratch.fileName, 'scratch-shot.png');
+
+    const fromRelUpload = await backend.readMedia(convId, 'uploaded-photo.jpg');
+    assert.equal(fromRelUpload.mimeType, 'image/jpeg');
+
+    // Subagent brain dir screenshot (absolute path under brain/)
+    const subagentShot = join(appDataDir, 'brain', subagentConvId, 'worker-shot.webp');
+    const fromSubagent = await backend.readMedia(convId, subagentShot);
+    assert.equal(fromSubagent.mimeType, 'image/webp');
+    assert.equal(fromSubagent.fileName, 'worker-shot.webp');
+
+    // Conversation's own project folder image (both absolute and relative)
+    const projSvgAbs = join(gitRepoDir, 'docs', 'diagram.svg');
+    const fromProjAbs = await backend.readMedia(convId, projSvgAbs);
+    assert.equal(fromProjAbs.mimeType, 'image/svg+xml');
+
+    const fromProjRel = await backend.readMedia(convId, 'docs/diagram.svg');
+    assert.equal(fromProjRel.mimeType, 'image/svg+xml');
+
+    // Different project's folder image -> FORBIDDEN
+    await assert.rejects(
+      () => backend.readMedia(convId, join(otherProjectDir, 'docs', 'other-proj.png')),
+      (err: unknown) => (err as { code?: string }).code === 'FORBIDDEN',
+    );
+
+    // Path traversal -> FORBIDDEN
+    for (const badPath of [
+      '../outside-secret.png',
+      '../../outside-secret.png',
+      '..%2Foutside-secret.png',
+      outsideImageFile,
+      pathToFileURL(outsideImageFile).toString(),
+      'https://example.com/img.png',
+    ]) {
+      await assert.rejects(
+        () => backend.readMedia(convId, badPath),
+        (err: unknown) => (err as { code?: string }).code === 'FORBIDDEN',
+        `Expected FORBIDDEN for ${badPath}`,
+      );
+    }
+
+    // Symlink escape to outside image -> FORBIDDEN
+    await assert.rejects(
+      () => backend.readMedia(convId, 'escape-img.png'),
+      (err: unknown) => (err as { code?: string }).code === 'FORBIDDEN',
+    );
+    await assert.rejects(
+      () => backend.readMedia(convId, join(appDataDir, 'brain', convId, 'escape-img.png')),
+      (err: unknown) => (err as { code?: string }).code === 'FORBIDDEN',
+    );
+
+    // Symlink inside brain pointing to non-image transcript.jsonl -> FORBIDDEN
+    await assert.rejects(
+      () => backend.readMedia(convId, 'sneaky-transcript.png'),
+      (err: unknown) => (err as { code?: string }).code === 'FORBIDDEN',
+    );
+
+    // Non-image files inside brain or project folder -> FORBIDDEN
+    for (const nonImg of [
+      'plan.md',
+      join(gitRepoDir, 'docs', 'source.ts'),
+      join(appDataDir, 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl'),
+    ]) {
+      await assert.rejects(
+        () => backend.readMedia(convId, nonImg),
+        (err: unknown) => (err as { code?: string }).code === 'FORBIDDEN',
+        `Expected FORBIDDEN for non-image ${nonImg}`,
+      );
+    }
+
+    // Missing file inside allowed root -> NOT_FOUND
+    await assert.rejects(
+      () => backend.readMedia(convId, 'does-not-exist.png'),
+      (err: unknown) => (err as { code?: string }).code === 'NOT_FOUND',
+    );
+    await assert.rejects(
+      () => backend.readMedia(convId, join(appDataDir, 'brain', convId, 'missing.png')),
+      (err: unknown) => (err as { code?: string }).code === 'NOT_FOUND',
+    );
+
+    // Oversized image (> 20 MiB) -> PAYLOAD_TOO_LARGE
+    await assert.rejects(
+      () => backend.readMedia(convId, 'oversized.png'),
+      (err: unknown) => (err as { code?: string }).code === 'PAYLOAD_TOO_LARGE',
+    );
 
     await backend.dispose?.();
   });

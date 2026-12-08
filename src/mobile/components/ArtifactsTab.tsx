@@ -20,6 +20,7 @@ import {
   IconImage,
   IconRefresh,
 } from './Icons.js';
+import { ImageLightbox, type LightboxImage } from './ImageLightbox.js';
 import { MarkdownView } from './MarkdownView.js';
 
 interface ArtifactsTabProps {
@@ -38,6 +39,7 @@ export function ArtifactsTab({ conversationId, onCountChange }: ArtifactsTabProp
   const [detailError, setDetailError] = useState<string | null>(null);
   const [showRaw, setShowRaw] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [lightboxImage, setLightboxImage] = useState<LightboxImage | null>(null);
 
   const fetchList = useCallback(async () => {
     setLoading(true);
@@ -58,6 +60,7 @@ export function ArtifactsTab({ conversationId, onCountChange }: ArtifactsTabProp
     setDetail(null);
     setDetailError(null);
     setShowRaw(false);
+    setLightboxImage(null);
     void fetchList();
   }, [fetchList]);
 
@@ -104,6 +107,7 @@ export function ArtifactsTab({ conversationId, onCountChange }: ArtifactsTabProp
                 setSelected(null);
                 setDetail(null);
                 setDetailError(null);
+                setLightboxImage(null);
               }}
             >
               <IconBack size={16} />
@@ -162,15 +166,32 @@ export function ArtifactsTab({ conversationId, onCountChange }: ArtifactsTabProp
           ) : detail ? (
             isImage && detail.encoding === 'base64' ? (
               <div className="artifact-image-frame">
-                <img
-                  src={`data:${mime};base64,${detail.content}`}
-                  alt={selected.name}
-                  className="artifact-image"
-                />
+                <button
+                  type="button"
+                  className="artifact-image-btn"
+                  onClick={() =>
+                    setLightboxImage({
+                      src: `data:${mime};base64,${detail.content}`,
+                      alt: selected.name,
+                      caption: selected.name,
+                    })
+                  }
+                  aria-label={`查看大图：${selected.name}`}
+                >
+                  <img
+                    src={`data:${mime};base64,${detail.content}`}
+                    alt={selected.name}
+                    className="artifact-image"
+                  />
+                </button>
               </div>
             ) : isMarkdown && !showRaw && detail.encoding === 'utf8' ? (
               <div className="artifact-markdown-card">
-                <MarkdownView content={detail.content} />
+                <MarkdownView
+                  content={detail.content}
+                  conversationId={conversationId}
+                  onOpenImage={setLightboxImage}
+                />
               </div>
             ) : (
               <div className="artifact-code-card">
@@ -181,6 +202,7 @@ export function ArtifactsTab({ conversationId, onCountChange }: ArtifactsTabProp
             )
           ) : null}
         </div>
+        <ImageLightbox image={lightboxImage} onClose={() => setLightboxImage(null)} />
       </div>
     );
   }

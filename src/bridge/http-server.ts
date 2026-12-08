@@ -1397,10 +1397,12 @@ export class MobileHttpServer {
     }
 
     if (method === 'GET' && pathname === MOBILE_ROUTES.CONVERSATIONS) {
+      const rawProjectId = url.searchParams.get('projectId')?.trim();
+      const rawPageToken = url.searchParams.get('pageToken')?.trim();
       const opts: ListConversationsOptions = {
-        projectId: url.searchParams.get('projectId') ?? undefined,
-        pageSize: parseOptionalInt(url.searchParams.get('pageSize'), 1, 200),
-        pageToken: url.searchParams.get('pageToken') ?? undefined,
+        projectId: rawProjectId ? rawProjectId : undefined,
+        pageSize: parseOptionalInt(url.searchParams.get('pageSize'), 1, 100) ?? 50,
+        pageToken: rawPageToken ? rawPageToken : undefined,
         includeArchived:
           url.searchParams.get('includeArchived') === 'true' ||
           url.searchParams.get('includeArchived') === '1',
@@ -1487,7 +1489,7 @@ export class MobileHttpServer {
 
     // Dynamic routes under /api/conversations/:id/...
     const convMatch = pathname.match(
-      /^\/api\/conversations\/([^/]+)(?:\/(transcript|messages|artifacts(?:\/content)?))?$/,
+      /^\/api\/conversations\/([^/]+)(?:\/(transcript|messages|media|artifacts(?:\/content)?))?$/,
     );
     if (convMatch) {
       const conversationId = safeDecodeSegment(convMatch[1] ?? '');
@@ -1624,6 +1626,141 @@ export class MobileHttpServer {
         }
         const artifact = await this.backend.readArtifact(conversationId, relPath);
         sendJson(res, 200, { ok: true, data: artifact }, transport);
+        return;
+      }
+
+      if (subResource === 'media' && (method === 'GET' || method === 'HEAD')) {
+        const src = url.searchParams.get('src')?.trim() ?? '';
+        if (!src) {
+          sendJson(
+            res,
+            400,
+            { ok: false, error: 'src query parameter is required', code: 'INVALID_QUERY' },
+            transport,
+          );
+          return;
+        }
+        const media = await this.backend.readMedia(conversationId, src);
+        if (media.sizeBytes > SECURITY.MAX_MEDIA_BYTES) {
+          throw new HttpRequestError(
+            413,
+            'PAYLOAD_TOO_LARGE',
+            `Media file exceeds maximum size of ${SECURITY.MAX_MEDIA_BYTES} bytes`,
+          );
+        }
+
+        const isSvg =
+          media.mimeType === 'image/svg+xml' ||
+          extname(media.fileName).toLowerCase() === '.svg';
+        const mediaHeaders: Record<string, string> = {
+          'Referrer-Policy': 'no-referrer',
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Type': media.mimeType,
+          'Content-Length': String(media.sizeBytes),
+          'Cache-Control': 'private, max-age=300',
+        };
+        if (isSvg) {
+          mediaHeaders['Content-Security-Policy'] = "default-src 'none'; sandbox";
+        }
+
+        if (method === 'HEAD') {
+          res.writeHead(200, mediaHeaders);
+          res.end();
+          return;
+        }
+
+        const stream = createReadStream(media.filePath);
+        await new Promise<void>((resolveStream) => {
+          let settled = false;
+          const done = (): void => {
+            if (settled) return;
+            settled = true;
+            resolveStream();
+          };
+
+          stream.once('open', (fd) => {
+            try {
+              const fdStat = fstatSync(fd);
+              if (!fdStat.isFile()) {
+                stream.destroy();
+                if (!res.headersSent) {
+                  sendJson(
+                    res,
+                    403,
+                    { ok: false, error: 'Media path is not a regular file', code: 'FORBIDDEN' },
+                    transport,
+                  );
+                }
+                done();
+                return;
+              }
+              if (fdStat.size > SECURITY.MAX_MEDIA_BYTES) {
+                stream.destroy();
+                if (!res.headersSent) {
+                  sendJson(
+                    res,
+                    413,
+                    {
+                      ok: false,
+                      error: `Media file exceeds maximum size of ${SECURITY.MAX_MEDIA_BYTES} bytes`,
+                      code: 'PAYLOAD_TOO_LARGE',
+                    },
+                    transport,
+                  );
+                }
+                done();
+                return;
+              }
+              mediaHeaders['Content-Length'] = String(fdStat.size);
+            } catch {
+              stream.destroy();
+              if (!res.headersSent) {
+                sendJson(
+                  res,
+                  404,
+                  { ok: false, error: 'Media file not found', code: 'NOT_FOUND' },
+                  transport,
+                );
+              }
+              done();
+              return;
+            }
+
+            if (res.writableEnded || res.destroyed) {
+              stream.destroy();
+              done();
+              return;
+            }
+            res.writeHead(200, mediaHeaders);
+            stream.pipe(res);
+          });
+
+          stream.on('error', () => {
+            stream.destroy();
+            if (!res.headersSent) {
+              sendJson(
+                res,
+                404,
+                { ok: false, error: 'Media file not found', code: 'NOT_FOUND' },
+                transport,
+              );
+            } else if (!res.destroyed) {
+              res.destroy();
+            }
+            done();
+          });
+
+          res.on('close', () => {
+            if (!stream.destroyed) {
+              stream.destroy();
+            }
+            done();
+          });
+
+          res.on('finish', () => {
+            done();
+          });
+        });
         return;
       }
     }
