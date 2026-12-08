@@ -1,6 +1,6 @@
 # Antigravity Mobile Connect — Android Client (`work.tbruce.agymobile`)
 
-Native Android client (`v0.4.1`) embedding Tailscale's user-space Go `tsnet` network stack (`libagytsnet.so`). Connect to your desktop Antigravity Mobile Connect bridge by scanning a QR code — **no external Tailscale VPN app required** on the phone, and **no Google Play Services** dependency.
+Native Android client (`v0.4.2`) embedding Tailscale's user-space Go `tsnet` network stack (`libagytsnet.so`). Connect to your desktop Antigravity Mobile Connect bridge by scanning a QR code — **no external Tailscale VPN app required** on the phone, and **no Google Play Services** dependency.
 
 ## Architecture
 
@@ -33,7 +33,7 @@ Native Android client (`v0.4.1`) embedding Tailscale's user-space Go `tsnet` net
 
 ## Versioning, Persistent Signing & Automated Releases
 
-- Default version in `app/build.gradle.kts`: `versionCode = 5`, `versionName = "0.4.1"` (shown in the app footer as `v<versionName> (build <versionCode>)`).
+- Default version in `app/build.gradle.kts`: `versionCode = 6`, `versionName = "0.4.2"` (shown in the app footer as `v<versionName> (build <versionCode>)`).
 - Override versions via Gradle properties without editing source files:
 
 ```bash
@@ -48,7 +48,7 @@ Native Android client (`v0.4.1`) embedding Tailscale's user-space Go `tsnet` net
 ```bash
 node android/scripts/sign-release-manifest.mjs \
   --verify latest.json \
-  --apk agy-mobile-connect-v0.4.1-arm64.apk
+  --apk agy-mobile-connect-v0.4.2-arm64.apk
 ```
 
 ## Security Hardening
@@ -95,8 +95,8 @@ Common options:
 # Build with persistent signing and publish update package to desktop bridge updates/ dir
 ./android/scripts/build-local.sh \
   --persistent-signing \
-  --version-code 5 \
-  --version-name 0.4.1 \
+  --version-code 6 \
+  --version-name 0.4.2 \
   --notes "Release notes" \
   --publish
 
@@ -112,8 +112,8 @@ To offload NDK and Gradle compilation to a separate macOS or Linux build host:
 ./android/scripts/build-remote.sh --host user@<remote-host>
 # Or with env vars:
 REMOTE_HOST=user@<remote-host> ./android/scripts/build-remote.sh \
-  --version-code 5 \
-  --version-name 0.4.1 \
+  --version-code 6 \
+  --version-name 0.4.2 \
   --notes "Release notes"
 ```
 

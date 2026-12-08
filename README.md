@@ -5,7 +5,7 @@ English | [简体中文](./README.zh-CN.md)
 [![CI](https://github.com/teleJa/agy-mobile-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/teleJa/agy-mobile-bridge/actions/workflows/ci.yml)
 [![Release APK](https://github.com/teleJa/agy-mobile-bridge/actions/workflows/release-apk.yml/badge.svg)](https://github.com/teleJa/agy-mobile-bridge/actions/workflows/release-apk.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-[![Version](https://img.shields.io/badge/version-v0.4.1-brightgreen.svg)](https://github.com/teleJa/agy-mobile-bridge/releases)
+[![Version](https://img.shields.io/badge/version-v0.4.2-brightgreen.svg)](https://github.com/teleJa/agy-mobile-bridge/releases)
 
 **Antigravity Mobile Connect (`agy-mobile-bridge`)** is an open-source, self-hosted mobile remote-control bridge for **Google Antigravity (Antigravity 2.0)**. Built on the official **Antigravity Plugin Sidecar + MCP App** standard and paired with a native **Android client embedding Go `tsnet`**, it lets you scan a one-time QR code on your desktop to stream live conversations, thinking/tool steps, artifacts, and read-only Git diffs from your phone — with **zero cloud relay**, **zero public internet exposure**, **zero CDP / Electron patching**, and **zero Android VPN slot conflict** (no external phone Tailscale VPN app or Google Play Services required; iOS and other mobile browsers work via the Tailnet Mobile PWA).
 
