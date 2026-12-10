@@ -12,12 +12,13 @@ import {
 import type { TransportInfo } from '../../shared/types.js';
 import type { SessionBackend } from '../backends/types.js';
 import { BridgeController } from '../index.js';
-import type { TransportProvider } from '../transport.js';
+import type { TransportProvider, TransportStartOptions } from '../transport.js';
 import {
   MAX_MODEL_ID_LENGTH,
   parseSettingsUpdate,
   SettingsValidationError,
   validateDefaultProjectMode,
+  validateHttpsPort,
   validateModelId,
 } from '../settings.js';
 
@@ -415,6 +416,137 @@ describe('bridge settings validation & persistence', () => {
       assert.equal(errStatus.autoStart, true);
       assert.ok(errStatus.lastError && errStatus.lastError.includes('Tailscale'));
       await c5.dispose();
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('validates and persists resolved httpsPort in settings.json and passes preferredHttpsPort on restart', async () => {
+    assert.equal(validateHttpsPort(1), 1);
+    assert.equal(validateHttpsPort(8443), 8443);
+    assert.equal(validateHttpsPort(8444), 8444);
+    assert.equal(validateHttpsPort(65535), 65535);
+    for (const bad of [0, -1, 65536, 8443.5, Number.NaN, '8443', null, undefined, {}]) {
+      assert.equal(validateHttpsPort(bad), null, `Expected invalid port: ${String(bad)}`);
+    }
+
+    const dataDir = mkdtempSync(join(tmpdir(), 'agy-httpsport-test-'));
+    const settingsPath = join(dataDir, DATA_FILES.SETTINGS);
+    const receivedOptions: TransportStartOptions[] = [];
+
+    const availableTailscale = async () => ({
+      available: true,
+      binaryPath: '/Applications/Tailscale.app/Contents/MacOS/Tailscale',
+      dnsName: 'test-mac.tail.ts.net',
+      nodeName: 'test-mac',
+      tailscaleIp: '100.64.0.10',
+      certDomains: ['test-mac.tail.ts.net'],
+      error: null,
+    });
+
+    const makeTransport = (fallbackPort: number): TransportProvider => {
+      let info: TransportInfo | null = null;
+      return {
+        mode: 'tailscale',
+        async start(localPort: number, options: TransportStartOptions = {}): Promise<TransportInfo> {
+          receivedOptions.push({
+            httpsPort: options.httpsPort,
+            preferredHttpsPort: options.preferredHttpsPort,
+          });
+          const chosenPort = options.httpsPort ?? options.preferredHttpsPort ?? fallbackPort;
+          info = {
+            mode: 'tailscale',
+            origin: `https://test-mac.tail.ts.net:${chosenPort}`,
+            wsUrl: `wss://test-mac.tail.ts.net:${chosenPort}/ws`,
+            host: `test-mac.tail.ts.net:${chosenPort}`,
+            localPort,
+            httpsPort: chosenPort,
+            isHttps: true,
+            tailscaleNode: 'test-mac',
+            tailscaleIp: '100.64.0.10',
+          };
+          return info;
+        },
+        async stop() {
+          info = null;
+        },
+        getInfo() {
+          return info;
+        },
+      };
+    };
+
+    try {
+      // 1. Corrupt/invalid httpsPort on disk is safely ignored.
+      writeFileSync(
+        settingsPath,
+        JSON.stringify({ version: 1, readOnly: false, httpsPort: 99999 }),
+        { mode: 0o600 },
+      );
+
+      const c1 = new BridgeController({
+        dataDir,
+        backend: createMinimalBackend(),
+        detectTailscaleFn: availableTailscale,
+        createTransportFn: () => makeTransport(8444),
+      });
+
+      const s1 = await c1.start({ mode: 'tailscale' });
+      assert.equal(s1.transport?.httpsPort, 8444);
+      assert.deepEqual(receivedOptions[0], {
+        httpsPort: undefined,
+        preferredHttpsPort: undefined,
+      });
+
+      // Calling start() again without explicit httpsPort does not restart the bridge.
+      const s1Again = await c1.start({ mode: 'tailscale' });
+      assert.equal(s1Again.transport?.httpsPort, 8444);
+      assert.equal(receivedOptions.length, 1);
+
+      const saved1 = JSON.parse(readFileSync(settingsPath, 'utf8')) as Record<string, unknown>;
+      assert.equal(saved1.httpsPort, 8444);
+      assert.equal(saved1.autoStart, true);
+      await c1.dispose();
+
+      // 2. Restart / boot passes preferredHttpsPort=8444 to transport.start().
+      const c2 = new BridgeController({
+        dataDir,
+        backend: createMinimalBackend(),
+        detectTailscaleFn: availableTailscale,
+        createTransportFn: () => makeTransport(8443),
+      });
+      assert.equal(await c2.boot(), true);
+      assert.deepEqual(receivedOptions[1], {
+        httpsPort: undefined,
+        preferredHttpsPort: 8444,
+      });
+      assert.equal((await c2.getStatus()).transport?.httpsPort, 8444);
+
+      // 3. Explicit stop() preserves httpsPort on disk for future restarts.
+      await c2.stop();
+      const savedAfterStop = JSON.parse(readFileSync(settingsPath, 'utf8')) as Record<string, unknown>;
+      assert.equal(savedAfterStop.httpsPort, 8444);
+      assert.equal(savedAfterStop.autoStart, false);
+
+      // 4. Explicit httpsPort override passes httpsPort (not preferredHttpsPort) and updates settings.json.
+      const sExplicit = await c2.start({ mode: 'tailscale', httpsPort: 9443 });
+      assert.equal(sExplicit.transport?.httpsPort, 9443);
+      assert.deepEqual(receivedOptions[2], {
+        httpsPort: 9443,
+        preferredHttpsPort: undefined,
+      });
+      const savedExplicit = JSON.parse(readFileSync(settingsPath, 'utf8')) as Record<string, unknown>;
+      assert.equal(savedExplicit.httpsPort, 9443);
+
+      // 5. Invalid explicit httpsPort fails without stopping the running bridge.
+      await assert.rejects(
+        () => c2.start({ mode: 'tailscale', httpsPort: 70000 }),
+        /Invalid Tailscale HTTPS port/i,
+      );
+      assert.equal((await c2.getStatus()).state, 'running');
+      assert.equal((await c2.getStatus()).transport?.httpsPort, 9443);
+
+      await c2.dispose();
     } finally {
       rmSync(dataDir, { recursive: true, force: true });
     }

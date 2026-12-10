@@ -162,6 +162,10 @@ export const SECURITY = {
 
 export const DEFAULT_TAILSCALE_HTTPS_PORT = 8443;
 
+export const TAILSCALE_HTTPS_FALLBACK_PORTS = [
+  8443, 8444, 8445, 8446, 8447, 8448, 8449, 8450, 10000, 18443,
+] as const;
+
 /** Internal environment variable unlocking `loopback` transport strictly for automated local tests. */
 export const ENV_ALLOW_LOOPBACK = 'AGY_MOBILE_ALLOW_LOOPBACK';
 

@@ -3,8 +3,25 @@ import type {
   DefaultProjectMode,
 } from '../shared/types.js';
 
+export interface PersistedSettings {
+  version: 1;
+  readOnly: boolean;
+  autoStart: boolean;
+  autoStartOptOut?: boolean;
+  defaultModel: string;
+  defaultProjectMode: DefaultProjectMode;
+  httpsPort?: number;
+}
+
 export const MODEL_ID_REGEX = /^[a-zA-Z0-9._:-]+$/;
 export const MAX_MODEL_ID_LENGTH = 120;
+
+export function validateHttpsPort(raw: unknown): number | null {
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 1 || raw > 65535) {
+    return null;
+  }
+  return raw;
+}
 
 export class SettingsValidationError extends Error {
   readonly code = 'INVALID_REQUEST';

@@ -7,8 +7,8 @@ import {
 } from 'node:child_process';
 import { existsSync, openSync, readSync, closeSync } from 'node:fs';
 import {
-  DEFAULT_TAILSCALE_HTTPS_PORT,
   ENV_ALLOW_LOOPBACK,
+  TAILSCALE_HTTPS_FALLBACK_PORTS,
   WS_PATH,
 } from '../shared/protocol.js';
 import type { TransportInfo, TransportMode } from '../shared/types.js';
@@ -43,6 +43,7 @@ export interface TailscaleDetectResult {
 
 export interface TransportStartOptions {
   httpsPort?: number;
+  preferredHttpsPort?: number;
   onUnexpectedExit?: (reason: string) => void;
 }
 
@@ -308,6 +309,124 @@ export async function detectTailscale(
   };
 }
 
+function isValidPortNumber(port: unknown): port is number {
+  return typeof port === 'number' && Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
+function extractPortFromServeKey(key: string): number | null {
+  const trimmed = key.trim();
+  if (!trimmed) {
+    return null;
+  }
+  let rawPort: string | null = null;
+  if (/^\d+$/.test(trimmed)) {
+    rawPort = trimmed;
+  } else {
+    const match = trimmed.match(/:(\d+)$/);
+    if (match?.[1]) {
+      rawPort = match[1];
+    }
+  }
+  if (!rawPort) {
+    return null;
+  }
+  const parsed = Number.parseInt(rawPort, 10);
+  return isValidPortNumber(parsed) ? parsed : null;
+}
+
+function collectServeConfigPorts(config: unknown, busy: Set<number>): void {
+  if (!config || typeof config !== 'object' || Array.isArray(config)) {
+    return;
+  }
+  const record = config as Record<string, unknown>;
+  for (const sectionName of ['TCP', 'Web'] as const) {
+    const section = record[sectionName];
+    if (!section || typeof section !== 'object' || Array.isArray(section)) {
+      continue;
+    }
+    for (const [key, value] of Object.entries(section as Record<string, unknown>)) {
+      if (value === null || value === undefined) {
+        continue;
+      }
+      const port = extractPortFromServeKey(key);
+      if (port !== null) {
+        busy.add(port);
+      }
+    }
+  }
+}
+
+/**
+ * Parses `tailscale serve status --json` output and collects every TCP/Web
+ * port currently occupied by either persistent top-level rules or foreground
+ * `tailscale serve` sessions (`Foreground.<id>.TCP`/`Web`).
+ */
+export function parseBusyTailscaleServePorts(jsonText: string): Set<number> {
+  const busy = new Set<number>();
+  if (!jsonText || jsonText.trim().length === 0) {
+    return busy;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(jsonText);
+  } catch {
+    return busy;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return busy;
+  }
+
+  collectServeConfigPorts(parsed, busy);
+
+  const foreground = (parsed as Record<string, unknown>).Foreground;
+  if (foreground && typeof foreground === 'object' && !Array.isArray(foreground)) {
+    for (const entry of Object.values(foreground as Record<string, unknown>)) {
+      collectServeConfigPorts(entry, busy);
+    }
+  }
+
+  return busy;
+}
+
+export async function getBusyTailscaleServePorts(
+  deps: Pick<TailscaleProcessDeps, 'resolveBinary' | 'execFileText'> & {
+    binaryPath?: string;
+  } = {},
+): Promise<Set<number>> {
+  const binaryPath =
+    deps.binaryPath ?? (deps.resolveBinary ?? (() => resolveTailscaleBinary()))();
+  if (!binaryPath) {
+    return new Set<number>();
+  }
+  const execText = deps.execFileText ?? defaultExecFileText;
+  try {
+    const res = await execText(binaryPath, ['serve', 'status', '--json'], {
+      env: buildTailscaleEnv(),
+      timeout: 5_000,
+    });
+    if (res.stdout.includes(TAILSCALE_GUI_ERROR_MARKER)) {
+      return new Set<number>();
+    }
+    return parseBusyTailscaleServePorts(res.stdout);
+  } catch {
+    return new Set<number>();
+  }
+}
+
+export function isTailscalePortConflictError(err: unknown): boolean {
+  const message =
+    err instanceof Error
+      ? err.message
+      : typeof err === 'string'
+        ? err
+        : String(err ?? '');
+  const lower = message.toLowerCase();
+  return (
+    lower.includes('listener already exists for port') ||
+    lower.includes('already in use')
+  );
+}
+
 /**
  * Parses the Tailscale Serve foreground readiness stdout emitted by
  * `tailscale serve --https=<port> http://127.0.0.1:<localPort>`.
@@ -358,21 +477,76 @@ export class TailscaleServeTransport implements TransportProvider {
       await this.stop();
     }
 
-    const httpsPort = options.httpsPort ?? DEFAULT_TAILSCALE_HTTPS_PORT;
-    if (!Number.isInteger(httpsPort) || httpsPort < 1 || httpsPort > 65535) {
-      throw new Error(`Invalid Tailscale HTTPS port: ${String(httpsPort)}`);
+    const isExplicitPort = options.httpsPort !== undefined;
+    let candidatePorts: number[];
+
+    if (isExplicitPort) {
+      if (!isValidPortNumber(options.httpsPort)) {
+        throw new Error(`Invalid Tailscale HTTPS port: ${String(options.httpsPort)}`);
+      }
+      candidatePorts = [options.httpsPort];
+    } else {
+      const seen = new Set<number>();
+      candidatePorts = [];
+      if (isValidPortNumber(options.preferredHttpsPort)) {
+        seen.add(options.preferredHttpsPort);
+        candidatePorts.push(options.preferredHttpsPort);
+      }
+      for (const port of TAILSCALE_HTTPS_FALLBACK_PORTS) {
+        if (!seen.has(port)) {
+          seen.add(port);
+          candidatePorts.push(port);
+        }
+      }
     }
 
     const detected = await this.detect();
     if (!detected.available || !detected.binaryPath) {
       throw new Error(detected.error ?? 'Tailscale Serve is unavailable.');
     }
+    const binaryPath = detected.binaryPath;
 
+    let portsToTry = candidatePorts;
+    if (!isExplicitPort) {
+      const busyPorts = await getBusyTailscaleServePorts({
+        binaryPath,
+        execFileText: this.deps.execFileText,
+      });
+      portsToTry = candidatePorts.filter((port) => !busyPorts.has(port));
+      if (portsToTry.length === 0) {
+        throw new Error(
+          `All candidate Tailscale Serve HTTPS ports are already in use: ${candidatePorts.join(', ')}.`,
+        );
+      }
+    }
+
+    for (const httpsPort of portsToTry) {
+      try {
+        return await this.startOnPort(localPort, httpsPort, binaryPath, detected, options);
+      } catch (err) {
+        if (!isExplicitPort && isTailscalePortConflictError(err)) {
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    throw new Error(
+      `All candidate Tailscale Serve HTTPS ports are already in use (tried: ${candidatePorts.join(', ')}).`,
+    );
+  }
+
+  private async startOnPort(
+    localPort: number,
+    httpsPort: number,
+    binaryPath: string,
+    detected: TailscaleDetectResult,
+    options: TransportStartOptions,
+  ): Promise<TransportInfo> {
     const isWrapperFn = this.deps.isShellWrapper ?? isShellWrapperScript;
     const spawnFn = this.deps.spawnChild ?? spawn;
     const startTimeoutMs = this.deps.startTimeoutMs ?? 10_000;
 
-    const binaryPath = detected.binaryPath;
     const isWrapper = isWrapperFn(binaryPath);
     this.detachedWrapper = isWrapper;
     this.stopping = false;
@@ -431,7 +605,7 @@ export class TailscaleServeTransport implements TransportProvider {
 
         const onStderr = (chunk: Buffer | string): void => {
           stderrBuf += chunk.toString();
-          if (stderrBuf.includes('listener already exists for port')) {
+          if (isTailscalePortConflictError(stderrBuf)) {
             finish(() => {
               reject(
                 new Error(

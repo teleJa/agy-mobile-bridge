@@ -6,7 +6,6 @@ import {
   DATA_FILES,
   DEFAULT_MODEL_ID,
   DEFAULT_PROJECT_MODE,
-  DEFAULT_TAILSCALE_HTTPS_PORT,
   PLUGIN_NAME,
   SIDECAR_ID,
   WS_CLOSE_CODES,
@@ -42,7 +41,9 @@ import {
   parseSettingsUpdate,
   SettingsValidationError,
   validateDefaultProjectMode,
+  validateHttpsPort,
   validateModelId,
+  type PersistedSettings,
 } from './settings.js';
 import {
   detectTailscale,
@@ -55,15 +56,6 @@ import {
 
 export const BRIDGE_VERSION = '0.4.2';
 const TAILSCALE_DETECT_CACHE_MS = 5_000;
-
-interface PersistedSettings {
-  version: 1;
-  readOnly: boolean;
-  autoStart: boolean;
-  autoStartOptOut?: boolean;
-  defaultModel: string;
-  defaultProjectMode: DefaultProjectMode;
-}
 
 export function resolveBridgeDataDir(
   env: NodeJS.ProcessEnv = process.env,
@@ -111,6 +103,7 @@ export class BridgeController implements BridgeControlHandler {
   private autoStartOptOut = false;
   private defaultModel: string = DEFAULT_MODEL_ID;
   private defaultProjectMode: DefaultProjectMode = DEFAULT_PROJECT_MODE;
+  private httpsPort: number | undefined = undefined;
   private lastError: string | null = null;
 
   private httpServer: MobileHttpServer | null = null;
@@ -171,6 +164,10 @@ export class BridgeController implements BridgeControlHandler {
       if (validProjectMode) {
         this.defaultProjectMode = validProjectMode;
       }
+      const validHttpsPort = validateHttpsPort(parsed.httpsPort);
+      if (validHttpsPort !== null) {
+        this.httpsPort = validHttpsPort;
+      }
     } catch {
       // Fall back to defaults if corrupted.
     }
@@ -184,6 +181,7 @@ export class BridgeController implements BridgeControlHandler {
       ...(this.autoStartOptOut ? { autoStartOptOut: true } : {}),
       defaultModel: this.defaultModel,
       defaultProjectMode: this.defaultProjectMode,
+      ...(this.httpsPort !== undefined ? { httpsPort: this.httpsPort } : {}),
     };
     atomicWritePrivateFile(this.settingsPath, JSON.stringify(payload, null, 2));
   }
@@ -264,7 +262,7 @@ export class BridgeController implements BridgeControlHandler {
   async start(params: ControlStartRequest = {}): Promise<BridgeStatus> {
     return this.runSerialized(async () => {
       const requestedMode: TransportMode = params.mode ?? 'tailscale';
-      const requestedHttpsPort = params.httpsPort ?? DEFAULT_TAILSCALE_HTTPS_PORT;
+      const explicitHttpsPort = params.httpsPort;
 
       if (requestedMode === 'loopback' && !isLoopbackTransportAllowed(this.env)) {
         throw new Error(
@@ -272,11 +270,20 @@ export class BridgeController implements BridgeControlHandler {
         );
       }
 
+      if (
+        requestedMode === 'tailscale' &&
+        explicitHttpsPort !== undefined &&
+        validateHttpsPort(explicitHttpsPort) === null
+      ) {
+        throw new Error(`Invalid Tailscale HTTPS port: ${String(explicitHttpsPort)}`);
+      }
+
       if (this.state === 'running' && this.transportInfo) {
         const sameMode = this.transportInfo.mode === requestedMode;
         const samePort =
           requestedMode !== 'tailscale' ||
-          this.transportInfo.httpsPort === requestedHttpsPort;
+          explicitHttpsPort === undefined ||
+          this.transportInfo.httpsPort === explicitHttpsPort;
         if (sameMode && samePort) {
           if (typeof params.readOnly === 'boolean' && params.readOnly !== this.readOnly) {
             this.readOnly = params.readOnly;
@@ -319,7 +326,11 @@ export class BridgeController implements BridgeControlHandler {
       try {
         const localPort = await httpServer.listen();
         const info = await transport.start(localPort, {
-          httpsPort: requestedHttpsPort,
+          ...(requestedMode === 'tailscale'
+            ? explicitHttpsPort !== undefined
+              ? { httpsPort: explicitHttpsPort }
+              : { preferredHttpsPort: this.httpsPort }
+            : {}),
           onUnexpectedExit: (reason) => {
             void this.handleUnexpectedTransportExit(transport, reason);
           },
@@ -332,8 +343,19 @@ export class BridgeController implements BridgeControlHandler {
         this.startedAt = new Date(this.now()).toISOString();
         this.lastError = null;
 
-        if (info.mode === 'tailscale' && !this.autoStartOptOut && !this.autoStart) {
-          this.autoStart = true;
+        let settingsChanged = false;
+        if (info.mode === 'tailscale') {
+          if (!this.autoStartOptOut && !this.autoStart) {
+            this.autoStart = true;
+            settingsChanged = true;
+          }
+          const resolvedPort = validateHttpsPort(info.httpsPort);
+          if (resolvedPort !== null && resolvedPort !== this.httpsPort) {
+            this.httpsPort = resolvedPort;
+            settingsChanged = true;
+          }
+        }
+        if (settingsChanged) {
           this.saveSettings();
         }
 
