@@ -20,7 +20,7 @@ import type { BridgeStatus, ControlApiResponse } from '../shared/types.js';
 import { createBridgeControlClient, type BridgeControlClient } from './control-client.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const SERVER_VERSION = '0.4.2';
+const SERVER_VERSION = '0.4.3';
 
 function resolvePanelHtmlPath(): string {
   const override = process.env.AGY_MOBILE_DESKTOP_UI_HTML?.trim();

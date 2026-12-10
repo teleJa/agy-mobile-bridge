@@ -1,6 +1,6 @@
 # Mobile Connect (`agy-mobile-bridge`)
 
-Version `v0.4.2` — Connect your Android phone (with embedded `tsnet`, no external VPN app needed) or any Tailscale mobile browser to desktop **Antigravity 2.0** by scanning a one-time QR code over private **Tailscale Serve HTTPS**.
+Version `v0.4.3` — Connect your Android phone (with embedded `tsnet`, no external VPN app needed) or any Tailscale mobile browser to desktop **Antigravity 2.0** by scanning a one-time QR code over private **Tailscale Serve HTTPS**.
 
 Repository: [https://github.com/teleJa/agy-mobile-bridge](https://github.com/teleJa/agy-mobile-bridge)
 
