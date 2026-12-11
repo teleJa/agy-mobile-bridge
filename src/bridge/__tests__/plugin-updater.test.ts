@@ -1309,6 +1309,7 @@ describe('PluginUpdateManager idle gate, major-version policy, concurrency & Con
 
       const gate: { release: (() => void) | null } = { release: null };
       let holdNextStableApi = false;
+      let onStableApiEntered: (() => void) | null = null;
       let isIdle = false;
       let idleChecks = 0;
 
@@ -1317,6 +1318,8 @@ describe('PluginUpdateManager idle gate, major-version policy, concurrency & Con
           if (holdNextStableApi) {
             await new Promise<void>((r) => {
               gate.release = r;
+              onStableApiEntered?.();
+              onStableApiEntered = null;
             });
           }
           return {
@@ -1407,8 +1410,11 @@ describe('PluginUpdateManager idle gate, major-version policy, concurrency & Con
       // 4. Switch back to stable, start slow in-flight check, then switch channel to beta mid-flight -> stale stable result MUST NOT overwrite beta state
       mgr.updateSettings({ updateChannel: 'stable' });
       holdNextStableApi = true;
+      const enteredStableApi = new Promise<void>((r) => {
+        onStableApiEntered = r;
+      });
       const inFlightPromise = mgr.check();
-      await new Promise((r) => setTimeout(r, 15));
+      await enteredStableApi;
       mgr.updateSettings({ updateChannel: 'beta' });
       gate.release?.();
       await inFlightPromise;

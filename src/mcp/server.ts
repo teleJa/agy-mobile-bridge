@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -442,12 +442,19 @@ async function main(): Promise<void> {
   console.error(`[${PLUGIN_NAME}] MCP server started (stdio)`);
 }
 
-// Run only when invoked directly as entrypoint (not when imported in tests)
+// Run only when invoked directly as entrypoint (not when imported or bundled in tests)
 const isEntry = (() => {
+  if (process.execArgv.includes('--test') || process.env.NODE_TEST_CONTEXT) {
+    return false;
+  }
+  const argvPath = process.argv[1];
+  if (!argvPath) return false;
   try {
-    const argvPath = process.argv[1];
-    if (!argvPath) return false;
-    return resolve(argvPath) === resolve(fileURLToPath(import.meta.url));
+    const selfPath = realpathSync(fileURLToPath(import.meta.url));
+    if (/\.test\.[cm]?[jt]s$/i.test(selfPath)) {
+      return false;
+    }
+    return selfPath === realpathSync(resolve(argvPath));
   } catch {
     return false;
   }
