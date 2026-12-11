@@ -15,9 +15,13 @@ import org.junit.Test
 @OptIn(ExperimentalCoroutinesApi::class)
 class TsnetControllerEngineTest {
 
-    private class FakeTargetStore : TargetStore {
+    private class FakeTargetStore(
+        initialTargets: List<SavedTarget> = emptyList(),
+        private var legacyOrigin: String? = null,
+        private var legacyHost: String? = null
+    ) : TargetStore {
         private var hostname = DEFAULT_TSNET_HOSTNAME
-        private var lastTarget: SavedTarget? = null
+        private var targets: List<SavedTarget> = SavedTargetsCodec.normalize(initialTargets)
         private var cameraRequested = false
         private var notifRequested = false
 
@@ -26,13 +30,52 @@ class TsnetControllerEngineTest {
             this.hostname = hostname
         }
 
-        override fun getLastTarget(): SavedTarget? = lastTarget
+        override fun getSavedTargets(): List<SavedTarget> {
+            if (targets.isEmpty() && !legacyOrigin.isNullOrBlank()) {
+                val origin = SavedTargetsCodec.cleanOrigin(legacyOrigin!!)
+                val host = SavedTargetsCodec.cleanHost(legacyHost.orEmpty(), origin)
+                targets = listOf(SavedTarget(origin = origin, host = host))
+                legacyOrigin = null
+                legacyHost = null
+            }
+            return targets
+        }
+
+        override fun upsertSavedTarget(
+            origin: String,
+            host: String,
+            alias: String?,
+            connectedAtMs: Long
+        ): List<SavedTarget> {
+            targets = SavedTargetsCodec.upsert(
+                current = getSavedTargets(),
+                origin = origin,
+                host = host,
+                alias = alias,
+                connectedAtMs = connectedAtMs
+            )
+            return targets
+        }
+
+        override fun renameSavedTarget(origin: String, alias: String): List<SavedTarget> {
+            targets = SavedTargetsCodec.rename(getSavedTargets(), origin, alias)
+            return targets
+        }
+
+        override fun removeSavedTarget(origin: String): List<SavedTarget> {
+            targets = SavedTargetsCodec.remove(getSavedTargets(), origin)
+            return targets
+        }
+
+        override fun getLastTarget(): SavedTarget? = getSavedTargets().firstOrNull()
         override fun saveLastTarget(origin: String, host: String) {
-            lastTarget = SavedTarget(origin, host)
+            upsertSavedTarget(origin = origin, host = host)
         }
 
         override fun clearLastTarget() {
-            lastTarget = null
+            targets = emptyList()
+            legacyOrigin = null
+            legacyHost = null
         }
 
         override fun wasCameraPermissionRequested(): Boolean = cameraRequested
@@ -78,7 +121,9 @@ class TsnetControllerEngineTest {
         var lastStartFilesDir: String? = null
         var lastStartHostname: String? = null
         var connectCalls = 0
+        var disconnectCalls = 0
         var lastQrInput: String? = null
+        var connectHandler: ((String) -> String)? = null
         var notifyCalls = 0
         var logoutCalls = 0
         var stopCalls = 0
@@ -102,10 +147,13 @@ class TsnetControllerEngineTest {
         override fun connectQr(qrRaw: String): String {
             connectCalls++
             lastQrInput = qrRaw
-            return connectResponse
+            return connectHandler?.invoke(qrRaw) ?: connectResponse
         }
 
-        override fun disconnectTarget(): String = disconnectResponse
+        override fun disconnectTarget(): String {
+            disconnectCalls++
+            return disconnectResponse
+        }
 
         override fun probeTarget(targetOrigin: String): String = probeResponse
 
@@ -235,13 +283,9 @@ class TsnetControllerEngineTest {
         val okRes = controller.connectQr("https://my-desktop.tail00000.ts.net:8443/pair#c=PairCode_99")
         assertTrue(okRes is BridgeResult.Success)
         assertEquals(1, bridge.connectCalls)
-        assertEquals(
-            SavedTarget(
-                origin = "https://my-desktop.tail00000.ts.net:8443",
-                host = "my-desktop.tail00000.ts.net:8443"
-            ),
-            controller.lastSavedTarget.value
-        )
+        assertEquals("https://my-desktop.tail00000.ts.net:8443", controller.lastSavedTarget.value?.origin)
+        assertEquals("my-desktop.tail00000.ts.net:8443", controller.lastSavedTarget.value?.host)
+        assertEquals(1, controller.savedTargets.value.size)
         assertNotNull(controller.activeSession.value)
         assertEquals(
             "http://agy-0123456789abcdef.localhost:19423/pair#c=PairCode_99",
@@ -385,6 +429,111 @@ class TsnetControllerEngineTest {
         assertNotNull(normalized)
         assertEquals("http://agy-0123456789abcdef.localhost:19423/", normalized?.proxyUrl)
         assertFalse(normalized?.hasPairCode == true)
+
+        controller.shutdownForTests()
+    }
+
+    @Test
+    fun multiDesktop_migratesLegacyPreservesAliasSwitchesAndRemovesCleanly() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        var wallNow = 10_000L
+        val originA = "https://office-mini.tail00000.ts.net:8443"
+        val hostA = "office-mini.tail00000.ts.net:8443"
+        val originB = "https://travel-laptop.tail00000.ts.net:8444"
+        val hostB = "travel-laptop.tail00000.ts.net:8444"
+
+        val bridge = FakeTsnetBridge().apply {
+            connectHandler = { raw ->
+                when {
+                    raw.startsWith(originA) -> """
+                        {
+                          "ok": true,
+                          "data": {
+                            "proxyUrl": "http://agy-aaaaaaaaaaaaaaaa.localhost:19423/",
+                            "proxyOrigin": "http://agy-aaaaaaaaaaaaaaaa.localhost:19423",
+                            "targetOrigin": "$originA",
+                            "targetHost": "$hostA",
+                            "hasPairCode": false
+                          }
+                        }
+                    """.trimIndent()
+                    else -> """
+                        {
+                          "ok": true,
+                          "data": {
+                            "proxyUrl": "http://agy-bbbbbbbbbbbbbbbb.localhost:19423/",
+                            "proxyOrigin": "http://agy-bbbbbbbbbbbbbbbb.localhost:19423",
+                            "targetOrigin": "$originB",
+                            "targetHost": "$hostB",
+                            "hasPairCode": false
+                          }
+                        }
+                    """.trimIndent()
+                }
+            }
+        }
+
+        // Start with a legacy single-target store -> automatically migrated into savedTargets
+        val store = FakeTargetStore(
+            legacyOrigin = originA,
+            legacyHost = hostA
+        )
+        val controller = TsnetControllerEngine(
+            bridge = bridge,
+            store = store,
+            filesDirProvider = { "/tmp/files" },
+            ioDispatcher = dispatcher,
+            wallClockMs = { wallNow }
+        )
+
+        assertEquals(1, controller.savedTargets.value.size)
+        assertEquals(originA, controller.savedTargets.value[0].origin)
+        assertEquals("office-mini", controller.savedTargets.value[0].displayName)
+        assertEquals(originA, controller.lastSavedTarget.value?.origin)
+
+        // Rename Desktop A
+        controller.renameSavedTarget(originA, "Office Mini")
+        assertEquals("Office Mini", controller.savedTargets.value[0].displayName)
+
+        // Connect Desktop B -> both desktops retained, B moves to head
+        wallNow = 20_000L
+        val connectB = controller.connectQr("$originB/pair#c=PairCode_B1")
+        assertTrue(connectB is BridgeResult.Success)
+        assertEquals(2, controller.savedTargets.value.size)
+        assertEquals(originB, controller.savedTargets.value[0].origin)
+        assertEquals(originA, controller.savedTargets.value[1].origin)
+        assertEquals("Office Mini", controller.savedTargets.value[1].alias)
+        assertEquals(originB, controller.activeSession.value?.targetOrigin)
+
+        // Rename Desktop B
+        controller.renameSavedTarget(originB, "Laptop")
+        assertEquals("Laptop", controller.savedTargets.value[0].displayName)
+
+        // Switch back to Desktop A -> moves A to head while preserving A's custom alias and keeping B
+        wallNow = 30_000L
+        val connectA = controller.connectQr(originA)
+        assertTrue(connectA is BridgeResult.Success)
+        assertEquals(2, controller.savedTargets.value.size)
+        assertEquals(originA, controller.savedTargets.value[0].origin)
+        assertEquals("Office Mini", controller.savedTargets.value[0].alias)
+        assertEquals(originB, controller.savedTargets.value[1].origin)
+        assertEquals("Laptop", controller.savedTargets.value[1].alias)
+        assertEquals(originA, controller.activeSession.value?.targetOrigin)
+        assertEquals(0, bridge.disconnectCalls)
+
+        // Remove inactive Desktop B -> active session A remains untouched
+        controller.removeSavedTarget(originB)
+        assertEquals(1, controller.savedTargets.value.size)
+        assertEquals(originA, controller.savedTargets.value[0].origin)
+        assertEquals(originA, controller.activeSession.value?.targetOrigin)
+        assertEquals(0, bridge.disconnectCalls)
+
+        // Remove active Desktop A -> clears active session and disconnects proxy
+        controller.removeSavedTarget(originA)
+        assertTrue(controller.savedTargets.value.isEmpty())
+        assertNull(controller.lastSavedTarget.value)
+        assertNull(controller.activeSession.value)
+        assertEquals(1, bridge.disconnectCalls)
 
         controller.shutdownForTests()
     }

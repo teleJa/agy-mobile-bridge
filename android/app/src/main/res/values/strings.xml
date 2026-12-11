@@ -26,16 +26,45 @@
     <string name="btn_login_browser">在浏览器登录 Tailscale</string>
     <string name="btn_copy_login_url">复制登录链接</string>
 
-    <!-- Connect CTAs -->
+    <!-- Connect CTAs & Saved Desktops -->
     <string name="btn_scan_qr">扫码连接桌面 Antigravity</string>
-    <string name="btn_reconnect_last">重连上次桌面</string>
-    <string name="btn_reconnect_last_with_host">重连上次桌面 · %1$s</string>
-    <string name="btn_reconnecting_probe">正在检测桌面连接…</string>
+    <string name="btn_scan_qr_new">扫码连接新桌面</string>
     <string name="btn_return_workspace">返回已连接工作台</string>
+    <string name="btn_return_workspace_named">返回工作台 · %1$s</string>
     <string name="btn_manual_pair">手动输入配对链接</string>
+    <string name="card_saved_desktops_title">已配对桌面</string>
+    <string name="card_saved_desktops_title_count">已配对桌面 (%1$d)</string>
+    <string name="card_saved_desktops_hint">轻触一键连接</string>
+    <string name="badge_desktop_current">当前</string>
+    <string name="badge_desktop_recent">最近</string>
+    <string name="desktop_connecting_named">正在连接 %1$s…</string>
+    <string name="menu_desktop_rename">重命名备注</string>
+    <string name="menu_desktop_remove">移除记录</string>
+    <string name="dialog_rename_title">重命名桌面备注</string>
+    <string name="dialog_rename_hint">例如：公司 Mac mini / 笔记本</string>
+    <string name="dialog_rename_helper">留空则显示默认主机名（%1$s）</string>
+    <string name="dialog_rename_save">保存</string>
+    <string name="dialog_remove_title">移除桌面记录？</string>
+    <string name="dialog_remove_message">将从已配对桌面列表中移除「%1$s」（%2$s）。下次连接此桌面时可重新扫码。</string>
+    <string name="dialog_remove_active_message">「%1$s」（%2$s）当前处于连接状态。移除记录后将断开当前桌面会话，下次连接需重新扫码。</string>
+    <string name="dialog_remove_confirm">移除</string>
+    <string name="msg_desktop_renamed">已更新备注：%1$s</string>
+    <string name="msg_desktop_removed">已移除桌面记录：%1$s</string>
     <string name="reconnect_error_title">无法连接到桌面服务</string>
+    <string name="reconnect_error_title_named">无法连接到「%1$s」</string>
     <string name="reconnect_error_retry">重试连接</string>
     <string name="reconnect_error_scan">重新扫码</string>
+
+    <!-- Desktop Switcher Sheet -->
+    <string name="switcher_title">切换桌面</string>
+    <string name="switcher_count">共 %1$d 台</string>
+    <string name="switcher_probing">正在检测 %1$s…</string>
+    <string name="switcher_empty">暂无已配对桌面，请先扫码配对</string>
+    <string name="switcher_action_manage">管理已配对桌面</string>
+    <string name="switcher_unreachable">无法切换到「%1$s」：%2$s</string>
+    <string name="cd_desktop_more">桌面更多操作</string>
+    <string name="cd_desktop_active">当前连接桌面</string>
+    <string name="cd_switch_desktop">切换桌面</string>
 
     <!-- Utilities -->
     <string name="section_utilities">运维与管理</string>
@@ -105,7 +134,7 @@
     <string name="logs_empty">暂无 tsnet 日志输出</string>
 
     <string name="dialog_reset_title">退出并重置节点？</string>
-    <string name="dialog_reset_message">此操作将登出当前内置 Tailscale 节点、清除本地节点身份与最近桌面记录，并清空 WebView 登录态 Cookie。下次使用需重新登录 Tailscale 并扫码配对。</string>
+    <string name="dialog_reset_message">此操作将登出当前内置 Tailscale 节点、清除本地节点身份与全部已配对桌面记录，并清空 WebView 登录态 Cookie。下次使用需重新登录 Tailscale 并扫码配对。</string>
     <string name="dialog_reset_confirm">确认重置</string>
 
     <string name="dialog_camera_rationale_title">需要相机权限</string>

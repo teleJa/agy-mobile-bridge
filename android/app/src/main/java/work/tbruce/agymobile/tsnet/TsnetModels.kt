@@ -55,8 +55,15 @@ data class LogsResult(
 
 data class SavedTarget(
     val origin: String,
-    val host: String
-)
+    val host: String,
+    val alias: String = "",
+    val lastConnectedAtMs: Long = 0L
+) {
+    val displayName: String
+        get() = alias.trim().ifEmpty {
+            host.substringBefore(":").substringBefore(".").ifEmpty { host }
+        }
+}
 
 data class ActiveWebSession(
     val proxyUrl: String,

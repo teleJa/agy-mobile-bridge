@@ -183,7 +183,12 @@ class TsnetForegroundService : Service() {
             )
 
         if (snapshot.state == EngineState.RUNNING && snapshot.targetHost.isNotBlank()) {
-            builder.setSubText(getString(R.string.notif_subtext_target, snapshot.targetHost))
+            val targetLabel = TsnetController.savedTargets.value
+                .firstOrNull { it.origin.equals(snapshot.targetOrigin, ignoreCase = true) }
+                ?.displayName
+                ?.ifBlank { snapshot.targetHost }
+                ?: snapshot.targetHost
+            builder.setSubText(getString(R.string.notif_subtext_target, targetLabel))
         }
 
         return builder.build()

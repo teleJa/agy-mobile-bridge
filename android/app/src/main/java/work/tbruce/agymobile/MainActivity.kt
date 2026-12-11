@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
+import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -26,6 +27,10 @@ import android.webkit.WebSettings
 import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.ImageButton
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
@@ -33,14 +38,18 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.ColorRes
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.widget.PopupMenu
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.isVisible
+import androidx.core.widget.NestedScrollView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import com.google.android.material.bottomsheet.BottomSheetDialog
+import com.google.android.material.button.MaterialButton
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.snackbar.Snackbar
 import com.google.android.material.textfield.TextInputEditText
@@ -59,6 +68,7 @@ import work.tbruce.agymobile.tsnet.EngineState
 import work.tbruce.agymobile.tsnet.QrPayloadValidator
 import work.tbruce.agymobile.tsnet.QrValidationResult
 import work.tbruce.agymobile.tsnet.SavedTarget
+import work.tbruce.agymobile.tsnet.SavedTargetsCodec
 import work.tbruce.agymobile.tsnet.TsnetController
 import work.tbruce.agymobile.update.AppUpdater
 import work.tbruce.agymobile.update.UpdateJsonParser
@@ -76,9 +86,14 @@ class MainActivity : AppCompatActivity() {
     private var currentLoadedUrl: String? = null
     private var pausedAtElapsedMs: Long = 0L
     private var mainFrameLoadFailed: Boolean = false
+    private var pendingClearHistory: Boolean = false
     private var isProbingReconnect: Boolean = false
+    private var probingTargetOrigin: String? = null
+    private var lastFailedTarget: SavedTarget? = null
     private var reconnectErrorMessage: String? = null
     private var latestUiState: UiState? = null
+    private var lastRenderedDesktopsKey: SavedDesktopsRenderKey? = null
+    private var activeSwitcherDialog: BottomSheetDialog? = null
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -237,6 +252,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        activeSwitcherDialog?.dismiss()
+        activeSwitcherDialog = null
         binding.webView.stopLoading()
         binding.webView.webChromeClient = null
         binding.webView.webViewClient = WebViewClient()
@@ -351,6 +368,10 @@ class MainActivity : AppCompatActivity() {
                 if (WebNavigationPolicy.shouldFlushCookiesForUrl(url, origin)) {
                     CookieManager.getInstance().flush()
                     if (!mainFrameLoadFailed) {
+                        if (pendingClearHistory) {
+                            pendingClearHistory = false
+                            view?.clearHistory()
+                        }
                         val safeUrl = WebNavigationPolicy.normalizeSafeReloadUrl(url, origin)
                         if (safeUrl != null) {
                             currentLoadedUrl = safeUrl
@@ -447,12 +468,11 @@ class MainActivity : AppCompatActivity() {
             ensureCameraPermissionAndScan()
         }
 
-        binding.btnReconnectLast.setOnClickListener {
-            reconnectLastDesktop()
-        }
-
         binding.btnReconnectErrorRetry.setOnClickListener {
-            reconnectLastDesktop()
+            val retryTarget = lastFailedTarget ?: TsnetController.savedTargets.value.firstOrNull()
+            if (retryTarget != null) {
+                connectToSavedDesktop(retryTarget)
+            }
         }
 
         binding.btnReconnectErrorScan.setOnClickListener {
@@ -495,6 +515,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         // Mode 2: Workspace Header Strip
+        binding.btnSwitchDesktop.setOnClickListener {
+            showDesktopSwitcherSheet()
+        }
+
         binding.btnWorkspaceUpdate.setOnClickListener {
             showSetupMode()
             binding.viewSetupContainer.post {
@@ -554,7 +578,7 @@ class MainActivity : AppCompatActivity() {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 combine(
                     TsnetController.snapshot,
-                    TsnetController.lastSavedTarget,
+                    TsnetController.savedTargets,
                     TsnetController.activeSession,
                     combine(
                         TsnetController.isBusy,
@@ -563,10 +587,10 @@ class MainActivity : AppCompatActivity() {
                         busy to nativeInitialized
                     },
                     AppUpdater.state
-                ) { snapshot, savedTarget, activeSession, (busy, nativeInitialized), updateState ->
+                ) { snapshot, savedTargets, activeSession, (busy, nativeInitialized), updateState ->
                     UiState(
                         snapshot = snapshot,
-                        savedTarget = savedTarget,
+                        savedTargets = savedTargets,
                         activeSession = activeSession,
                         busy = busy,
                         isNativeInitialized = nativeInitialized,
@@ -640,7 +664,7 @@ class MainActivity : AppCompatActivity() {
         binding.tvDnsName.text = snap.dnsName.ifBlank { empty }
         binding.tvTailnetName.text = snap.tailnetName.ifBlank { empty }
 
-        val displayDesktop = snap.targetHost.ifBlank { ui.savedTarget?.host.orEmpty() }
+        val displayDesktop = snap.targetHost.ifBlank { ui.latestSavedTarget?.host.orEmpty() }
         binding.rowLastDesktop.isVisible = displayDesktop.isNotBlank()
         if (displayDesktop.isNotBlank()) {
             binding.tvLastDesktop.text = displayDesktop
@@ -661,21 +685,43 @@ class MainActivity : AppCompatActivity() {
         val isRunning = snap.state == EngineState.RUNNING
         binding.sectionConnect.isVisible = isRunning
 
-        binding.btnReturnWorkspace.isVisible = isRunning && ui.activeSession != null
-
-        val saved = ui.savedTarget
-        binding.btnReconnectLast.isVisible = isRunning && saved != null
-        if (saved != null) {
-            binding.btnReconnectLast.text = if (isProbingReconnect) {
-                getString(R.string.btn_reconnecting_probe)
-            } else {
-                getString(R.string.btn_reconnect_last_with_host, saved.host)
-            }
+        val activeSession = ui.activeSession
+        binding.btnReturnWorkspace.isVisible = isRunning && activeSession != null
+        if (activeSession != null) {
+            val activeName = resolveDesktopDisplayName(
+                targetOrigin = activeSession.targetOrigin,
+                targetHost = activeSession.targetHost,
+                savedTargets = ui.savedTargets
+            )
+            binding.btnReturnWorkspace.text = getString(R.string.btn_return_workspace_named, activeName)
         }
+
+        val hasSavedTargets = ui.savedTargets.isNotEmpty()
+        binding.cardSavedDesktops.isVisible = isRunning && hasSavedTargets
+        if (isRunning && hasSavedTargets) {
+            binding.tvSavedDesktopsTitle.text = getString(
+                R.string.card_saved_desktops_title_count,
+                ui.savedTargets.size
+            )
+            renderSavedDesktopRows(ui, effectivelyBusy)
+        } else if (!hasSavedTargets) {
+            binding.listSavedDesktops.removeAllViews()
+            lastRenderedDesktopsKey = null
+        }
+
+        binding.btnScanQr.setText(
+            if (hasSavedTargets) R.string.btn_scan_qr_new else R.string.btn_scan_qr
+        )
 
         val showReconnectError = isRunning && !reconnectErrorMessage.isNullOrBlank()
         binding.cardReconnectError.isVisible = showReconnectError
         if (showReconnectError) {
+            val failed = lastFailedTarget
+            binding.tvReconnectErrorTitle.text = if (failed != null) {
+                getString(R.string.reconnect_error_title_named, failed.displayName)
+            } else {
+                getString(R.string.reconnect_error_title)
+            }
             binding.tvReconnectError.text = reconnectErrorMessage
             binding.btnReconnectErrorRetry.isEnabled = !effectivelyBusy
             binding.btnReconnectErrorScan.isEnabled = !effectivelyBusy
@@ -688,15 +734,258 @@ class MainActivity : AppCompatActivity() {
         )
         binding.btnToggleTsnet.isEnabled = !effectivelyBusy
         binding.btnScanQr.isEnabled = !effectivelyBusy
-        binding.btnReconnectLast.isEnabled = !effectivelyBusy
         binding.btnLogoutReset.isEnabled = !effectivelyBusy
 
-        // Workspace host title
-        val hostTitle = ui.activeSession?.targetHost
-            ?.ifBlank { snap.targetHost }
-            ?.ifBlank { getString(R.string.workspace_default_host) }
-            ?: getString(R.string.workspace_default_host)
-        binding.tvWorkspaceHost.text = hostTitle
+        // Workspace top-bar desktop title (uses custom alias when configured)
+        binding.tvWorkspaceHost.text = resolveDesktopDisplayName(
+            targetOrigin = activeSession?.targetOrigin?.ifBlank { snap.targetOrigin } ?: snap.targetOrigin,
+            targetHost = activeSession?.targetHost?.ifBlank { snap.targetHost } ?: snap.targetHost,
+            savedTargets = ui.savedTargets
+        )
+    }
+
+    private fun resolveDesktopDisplayName(
+        targetOrigin: String?,
+        targetHost: String?,
+        savedTargets: List<SavedTarget>
+    ): String {
+        val originKey = targetOrigin?.let { SavedTargetsCodec.normalizeOriginKey(it) }.orEmpty()
+        if (originKey.isNotEmpty()) {
+            val matched = savedTargets.firstOrNull {
+                SavedTargetsCodec.normalizeOriginKey(it.origin) == originKey
+            }
+            if (matched != null) {
+                return matched.displayName
+            }
+        }
+        val host = targetHost.orEmpty().trim()
+        if (host.isNotEmpty()) {
+            return SavedTarget(origin = targetOrigin.orEmpty(), host = host).displayName
+        }
+        return getString(R.string.workspace_default_host)
+    }
+
+    private fun renderSavedDesktopRows(ui: UiState, effectivelyBusy: Boolean) {
+        val activeOriginKey = ui.activeSession?.targetOrigin
+            ?.let { SavedTargetsCodec.normalizeOriginKey(it) }
+            .orEmpty()
+        val probingOriginKey = probingTargetOrigin
+            ?.let { SavedTargetsCodec.normalizeOriginKey(it) }
+            .orEmpty()
+        val renderKey = SavedDesktopsRenderKey(
+            targets = ui.savedTargets,
+            activeOriginKey = activeOriginKey,
+            probingOriginKey = probingOriginKey,
+            busy = effectivelyBusy
+        )
+        if (renderKey == lastRenderedDesktopsKey) return
+        lastRenderedDesktopsKey = renderKey
+
+        val container = binding.listSavedDesktops
+        container.removeAllViews()
+        val inflater = LayoutInflater.from(this)
+        val targets = ui.savedTargets
+
+        targets.forEachIndexed { index, target ->
+            val row = inflater.inflate(R.layout.item_saved_desktop, container, false)
+            val tvName = row.findViewById<TextView>(R.id.tvDesktopName)
+            val tvBadge = row.findViewById<TextView>(R.id.tvDesktopBadge)
+            val tvHost = row.findViewById<TextView>(R.id.tvDesktopHost)
+            val pbConnecting = row.findViewById<ProgressBar>(R.id.pbDesktopConnecting)
+            val btnMore = row.findViewById<ImageButton>(R.id.btnDesktopMore)
+
+            val targetKey = SavedTargetsCodec.normalizeOriginKey(target.origin)
+            val isActive = activeOriginKey.isNotEmpty() && targetKey == activeOriginKey
+            val isProbingThis = probingOriginKey.isNotEmpty() && targetKey == probingOriginKey
+
+            tvName.text = target.displayName
+
+            when {
+                isActive -> {
+                    tvBadge.isVisible = true
+                    tvBadge.setText(R.string.badge_desktop_current)
+                    tvBadge.backgroundTintList =
+                        ColorStateList.valueOf(ContextCompat.getColor(this, R.color.ok_soft))
+                    tvBadge.setTextColor(ContextCompat.getColor(this, R.color.ok_fg))
+                }
+                index == 0 && targets.size > 1 -> {
+                    tvBadge.isVisible = true
+                    tvBadge.setText(R.string.badge_desktop_recent)
+                    tvBadge.backgroundTintList =
+                        ColorStateList.valueOf(ContextCompat.getColor(this, R.color.accent_soft))
+                    tvBadge.setTextColor(ContextCompat.getColor(this, R.color.accent))
+                }
+                else -> {
+                    tvBadge.isVisible = false
+                }
+            }
+
+            if (isProbingThis) {
+                tvHost.text = getString(R.string.desktop_connecting_named, target.displayName)
+                tvHost.setTextColor(ContextCompat.getColor(this, R.color.accent))
+                tvHost.typeface = Typeface.DEFAULT
+                pbConnecting.isVisible = true
+            } else {
+                tvHost.text = target.host
+                tvHost.setTextColor(ContextCompat.getColor(this, R.color.text_muted))
+                tvHost.typeface = Typeface.MONOSPACE
+                pbConnecting.isVisible = false
+            }
+
+            row.isEnabled = !effectivelyBusy
+            row.alpha = if (effectivelyBusy && !isProbingThis) 0.6f else 1.0f
+            row.setOnClickListener {
+                connectToSavedDesktop(target)
+            }
+
+            btnMore.isEnabled = !effectivelyBusy
+            btnMore.setOnClickListener { anchor ->
+                showDesktopRowMenu(anchor, target)
+            }
+
+            container.addView(row)
+
+            if (index < targets.lastIndex) {
+                container.addView(createListDivider(horizontalMarginDp = 16))
+            }
+        }
+    }
+
+    private fun createListDivider(horizontalMarginDp: Int): View {
+        val density = resources.displayMetrics.density
+        val marginPx = (horizontalMarginDp * density).toInt()
+        val heightPx = (1 * density).toInt().coerceAtLeast(1)
+        return View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                heightPx
+            ).apply {
+                marginStart = marginPx
+                marginEnd = marginPx
+            }
+            setBackgroundColor(ContextCompat.getColor(this@MainActivity, R.color.border_subtle))
+        }
+    }
+
+    private fun showDesktopRowMenu(anchor: View, target: SavedTarget) {
+        val popup = PopupMenu(this, anchor)
+        popup.menu.add(0, MENU_DESKTOP_RENAME, 0, R.string.menu_desktop_rename)
+        popup.menu.add(0, MENU_DESKTOP_REMOVE, 1, R.string.menu_desktop_remove)
+        popup.setOnMenuItemClickListener { item ->
+            when (item.itemId) {
+                MENU_DESKTOP_RENAME -> {
+                    showRenameDesktopDialog(target)
+                    true
+                }
+                MENU_DESKTOP_REMOVE -> {
+                    showRemoveDesktopDialog(target)
+                    true
+                }
+                else -> false
+            }
+        }
+        popup.show()
+    }
+
+    private fun showRenameDesktopDialog(target: SavedTarget) {
+        val dialogView = LayoutInflater.from(this).inflate(R.layout.dialog_rename_desktop, null)
+        val inputLayout = dialogView.findViewById<TextInputLayout>(R.id.tilRenameDesktop)
+        val editText = dialogView.findViewById<TextInputEditText>(R.id.etRenameDesktop)
+
+        inputLayout.helperText = getString(R.string.dialog_rename_helper, target.host)
+        editText.setText(target.alias)
+        editText.setSelection(target.alias.length)
+
+        val dialog = MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.dialog_rename_title)
+            .setView(dialogView)
+            .setNegativeButton(R.string.dialog_action_cancel, null)
+            .setPositiveButton(R.string.dialog_rename_save, null)
+            .create()
+
+        fun save() {
+            val newAlias = editText.text?.toString().orEmpty().trim()
+            val updated = TsnetController.renameSavedTarget(target.origin, newAlias)
+            val savedItem = updated.firstOrNull {
+                SavedTargetsCodec.normalizeOriginKey(it.origin) ==
+                    SavedTargetsCodec.normalizeOriginKey(target.origin)
+            }
+            if (lastFailedTarget != null && savedItem != null &&
+                SavedTargetsCodec.normalizeOriginKey(lastFailedTarget!!.origin) ==
+                SavedTargetsCodec.normalizeOriginKey(savedItem.origin)
+            ) {
+                lastFailedTarget = savedItem
+            }
+            dialog.dismiss()
+            showSnackbar(
+                getString(
+                    R.string.msg_desktop_renamed,
+                    savedItem?.displayName ?: target.displayName
+                )
+            )
+        }
+
+        dialog.setOnShowListener {
+            dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                save()
+            }
+            editText.setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_DONE) {
+                    save()
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+
+        dialog.show()
+    }
+
+    private fun showRemoveDesktopDialog(target: SavedTarget) {
+        val isActive = TsnetController.activeSession.value?.let {
+            SavedTargetsCodec.normalizeOriginKey(it.targetOrigin) ==
+                SavedTargetsCodec.normalizeOriginKey(target.origin)
+        } == true
+
+        val message = if (isActive) {
+            getString(R.string.dialog_remove_active_message, target.displayName, target.host)
+        } else {
+            getString(R.string.dialog_remove_message, target.displayName, target.host)
+        }
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.dialog_remove_title)
+            .setMessage(message)
+            .setNegativeButton(R.string.dialog_action_cancel, null)
+            .setPositiveButton(R.string.dialog_remove_confirm) { _, _ ->
+                lifecycleScope.launch {
+                    val removedKey = SavedTargetsCodec.normalizeOriginKey(target.origin)
+                    val wasActive = TsnetController.activeSession.value?.let {
+                        SavedTargetsCodec.normalizeOriginKey(it.targetOrigin) == removedKey
+                    } == true
+
+                    TsnetController.removeSavedTarget(target.origin)
+
+                    if (lastFailedTarget != null &&
+                        SavedTargetsCodec.normalizeOriginKey(lastFailedTarget!!.origin) == removedKey
+                    ) {
+                        lastFailedTarget = null
+                        reconnectErrorMessage = null
+                    }
+                    if (wasActive) {
+                        allowedProxyOrigin = null
+                        currentLoadedUrl = null
+                        mainFrameLoadFailed = false
+                        pendingClearHistory = false
+                        binding.webView.clearHistory()
+                        binding.webView.loadUrl("about:blank")
+                    }
+                    latestUiState?.let { renderUiState(it) }
+                    showSnackbar(getString(R.string.msg_desktop_removed, target.displayName))
+                }
+            }
+            .show()
     }
 
     private fun renderUpdateState(ui: UiState) {
@@ -963,6 +1252,8 @@ class MainActivity : AppCompatActivity() {
             allowedProxyOrigin = null
             currentLoadedUrl = null
             mainFrameLoadFailed = false
+            pendingClearHistory = false
+            lastFailedTarget = null
             reconnectErrorMessage = null
             binding.webView.loadUrl("about:blank")
             showSetupMode()
@@ -1026,13 +1317,22 @@ class MainActivity : AppCompatActivity() {
             is QrValidationResult.Valid -> Unit
         }
 
+        lastFailedTarget = null
         reconnectErrorMessage = null
         latestUiState?.let { renderUiState(it) }
+
+        val previousOriginKey = TsnetController.activeSession.value?.targetOrigin
+            ?.let { SavedTargetsCodec.normalizeOriginKey(it) }
+            .orEmpty()
+        CookieManager.getInstance().flush()
 
         lifecycleScope.launch {
             when (val result = TsnetController.connectQr(rawInput)) {
                 is BridgeResult.Success -> {
                     val data = result.data
+                    val nextOriginKey = SavedTargetsCodec.normalizeOriginKey(data.targetOrigin)
+                    val isSwitchingDesktop =
+                        previousOriginKey.isNotEmpty() && previousOriginKey != nextOriginKey
                     openWorkspaceSession(
                         ActiveWebSession(
                             proxyUrl = data.proxyUrl,
@@ -1041,7 +1341,8 @@ class MainActivity : AppCompatActivity() {
                             targetHost = data.targetHost,
                             hasPairCode = data.hasPairCode
                         ),
-                        forceReload = true
+                        forceReload = true,
+                        clearHistory = isSwitchingDesktop
                     )
                 }
 
@@ -1052,27 +1353,25 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun reconnectLastDesktop() {
+    private fun connectToSavedDesktop(target: SavedTarget) {
         if (isProbingReconnect) return
         if (TsnetController.snapshot.value.state != EngineState.RUNNING) {
             showSnackbar(getString(R.string.msg_tsnet_not_running))
             return
         }
-        val saved = TsnetController.lastSavedTarget.value ?: TsnetController.store.getLastTarget()
-        if (saved == null) {
-            showSnackbar(getString(R.string.msg_connect_failed, "暂无上次连接的桌面记录"))
-            return
-        }
 
         isProbingReconnect = true
+        probingTargetOrigin = target.origin
+        lastFailedTarget = null
         reconnectErrorMessage = null
         latestUiState?.let { renderUiState(it) }
 
         lifecycleScope.launch {
             try {
-                when (val probe = TsnetController.probeTarget(saved.origin)) {
+                when (val probe = TsnetController.probeTarget(target.origin)) {
                     is BridgeResult.Success -> {
                         if (!probe.data.reachable) {
+                            lastFailedTarget = target
                             reconnectErrorMessage = probe.data.error.ifBlank {
                                 getString(R.string.workspace_error_502_detail)
                             }
@@ -1081,6 +1380,7 @@ class MainActivity : AppCompatActivity() {
                     }
 
                     is BridgeResult.Failure -> {
+                        lastFailedTarget = target
                         reconnectErrorMessage = probe.error.ifBlank {
                             getString(R.string.workspace_error_502_detail)
                         }
@@ -1088,9 +1388,17 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
-                when (val result = TsnetController.reconnectLastTarget()) {
+                val previousOriginKey = TsnetController.activeSession.value?.targetOrigin
+                    ?.let { SavedTargetsCodec.normalizeOriginKey(it) }
+                    .orEmpty()
+                CookieManager.getInstance().flush()
+
+                when (val result = TsnetController.connectQr(target.origin)) {
                     is BridgeResult.Success -> {
                         val data = result.data
+                        val nextOriginKey = SavedTargetsCodec.normalizeOriginKey(data.targetOrigin)
+                        val isSwitchingDesktop =
+                            previousOriginKey.isNotEmpty() && previousOriginKey != nextOriginKey
                         openWorkspaceSession(
                             ActiveWebSession(
                                 proxyUrl = data.proxyUrl,
@@ -1099,11 +1407,13 @@ class MainActivity : AppCompatActivity() {
                                 targetHost = data.targetHost,
                                 hasPairCode = data.hasPairCode
                             ),
-                            forceReload = true
+                            forceReload = true,
+                            clearHistory = isSwitchingDesktop
                         )
                     }
 
                     is BridgeResult.Failure -> {
+                        lastFailedTarget = target
                         reconnectErrorMessage = result.error.ifBlank {
                             getString(R.string.status_error_generic)
                         }
@@ -1111,9 +1421,177 @@ class MainActivity : AppCompatActivity() {
                 }
             } finally {
                 isProbingReconnect = false
+                probingTargetOrigin = null
                 latestUiState?.let { renderUiState(it) }
             }
         }
+    }
+
+    private fun showDesktopSwitcherSheet() {
+        activeSwitcherDialog?.dismiss()
+
+        val dialog = BottomSheetDialog(this)
+        val sheetView = LayoutInflater.from(this).inflate(
+            R.layout.dialog_desktop_switcher,
+            binding.mainRoot,
+            false
+        )
+        dialog.setContentView(sheetView)
+        var sheetDismissed = false
+        activeSwitcherDialog = dialog
+        dialog.setOnDismissListener {
+            sheetDismissed = true
+            if (activeSwitcherDialog === dialog) {
+                activeSwitcherDialog = null
+            }
+        }
+
+        val tvStatus = sheetView.findViewById<TextView>(R.id.tvSwitcherStatus)
+        val scrollView = sheetView.findViewById<NestedScrollView>(R.id.switcherScrollView)
+        val listContainer = sheetView.findViewById<LinearLayout>(R.id.listSwitcherDesktops)
+        val tvEmpty = sheetView.findViewById<TextView>(R.id.tvSwitcherEmpty)
+        val btnScanNew = sheetView.findViewById<MaterialButton>(R.id.btnSwitcherScanNew)
+        val btnManage = sheetView.findViewById<MaterialButton>(R.id.btnSwitcherManage)
+
+        val targets = TsnetController.savedTargets.value
+        val activeOriginKey = TsnetController.activeSession.value?.targetOrigin
+            ?.let { SavedTargetsCodec.normalizeOriginKey(it) }
+            .orEmpty()
+
+        tvStatus.text = getString(R.string.switcher_count, targets.size)
+        tvEmpty.isVisible = targets.isEmpty()
+
+        if (targets.size > 6) {
+            val maxHeightPx = (360 * resources.displayMetrics.density).toInt()
+            scrollView.layoutParams = scrollView.layoutParams.apply {
+                height = maxHeightPx
+            }
+        }
+
+        var isSwitching = false
+        val inflater = LayoutInflater.from(this)
+        val rowViews = ArrayList<View>(targets.size)
+
+        targets.forEachIndexed { index, target ->
+            val row = inflater.inflate(R.layout.item_switcher_desktop, listContainer, false)
+            val tvName = row.findViewById<TextView>(R.id.tvSwitcherName)
+            val tvHost = row.findViewById<TextView>(R.id.tvSwitcherHost)
+            val pbRow = row.findViewById<ProgressBar>(R.id.pbSwitcherRow)
+            val ivCheck = row.findViewById<ImageView>(R.id.ivSwitcherCheck)
+
+            val targetKey = SavedTargetsCodec.normalizeOriginKey(target.origin)
+            val isActive = activeOriginKey.isNotEmpty() && targetKey == activeOriginKey
+
+            tvName.text = target.displayName
+            tvHost.text = target.host
+            ivCheck.isVisible = isActive
+            pbRow.isVisible = false
+
+            row.setOnClickListener {
+                if (isSwitching) return@setOnClickListener
+                if (isActive) {
+                    dialog.dismiss()
+                    return@setOnClickListener
+                }
+                if (TsnetController.snapshot.value.state != EngineState.RUNNING) {
+                    dialog.dismiss()
+                    showSnackbar(getString(R.string.msg_tsnet_not_running))
+                    return@setOnClickListener
+                }
+
+                isSwitching = true
+                tvStatus.text = getString(R.string.switcher_probing, target.displayName)
+                tvStatus.setTextColor(ContextCompat.getColor(this, R.color.accent))
+                pbRow.isVisible = true
+                ivCheck.isVisible = false
+                btnScanNew.isEnabled = false
+                btnManage.isEnabled = false
+                rowViews.forEach { view ->
+                    view.isEnabled = false
+                    if (view !== row) {
+                        view.alpha = 0.55f
+                    }
+                }
+
+                lifecycleScope.launch {
+                    // Probe the target desktop BEFORE tearing down the active desktop proxy.
+                    val probeResult = TsnetController.probeTarget(target.origin)
+                    if (isFinishing || isDestroyed || sheetDismissed) return@launch
+
+                    val probeError = when (probeResult) {
+                        is BridgeResult.Success -> {
+                            if (probeResult.data.reachable) {
+                                null
+                            } else {
+                                probeResult.data.error.ifBlank {
+                                    getString(R.string.workspace_error_502_detail)
+                                }
+                            }
+                        }
+                        is BridgeResult.Failure -> {
+                            probeResult.error.ifBlank {
+                                getString(R.string.workspace_error_502_detail)
+                            }
+                        }
+                    }
+
+                    if (probeError != null) {
+                        dialog.dismiss()
+                        showSnackbar(
+                            getString(R.string.switcher_unreachable, target.displayName, probeError),
+                            longDuration = true
+                        )
+                        return@launch
+                    }
+
+                    CookieManager.getInstance().flush()
+                    when (val connectResult = TsnetController.connectQr(target.origin)) {
+                        is BridgeResult.Success -> {
+                            val data = connectResult.data
+                            dialog.dismiss()
+                            openWorkspaceSession(
+                                ActiveWebSession(
+                                    proxyUrl = data.proxyUrl,
+                                    proxyOrigin = data.proxyOrigin,
+                                    targetOrigin = data.targetOrigin,
+                                    targetHost = data.targetHost,
+                                    hasPairCode = data.hasPairCode
+                                ),
+                                forceReload = true,
+                                clearHistory = true
+                            )
+                        }
+                        is BridgeResult.Failure -> {
+                            dialog.dismiss()
+                            showSnackbar(
+                                getString(R.string.msg_connect_failed, connectResult.error),
+                                longDuration = true
+                            )
+                        }
+                    }
+                }
+            }
+
+            rowViews.add(row)
+            listContainer.addView(row)
+            if (index < targets.lastIndex) {
+                listContainer.addView(createListDivider(horizontalMarginDp = 20))
+            }
+        }
+
+        btnScanNew.setOnClickListener {
+            if (isSwitching) return@setOnClickListener
+            dialog.dismiss()
+            ensureCameraPermissionAndScan()
+        }
+
+        btnManage.setOnClickListener {
+            if (isSwitching) return@setOnClickListener
+            dialog.dismiss()
+            showSetupMode()
+        }
+
+        dialog.show()
     }
 
     private fun reloadWorkspaceFromUserAction(allowPendingPairRetry: Boolean) {
@@ -1149,18 +1627,30 @@ class MainActivity : AppCompatActivity() {
         return getString(R.string.workspace_error_5xx_generic_detail, statusCode)
     }
 
-    private fun openWorkspaceSession(session: ActiveWebSession, forceReload: Boolean) {
+    private fun openWorkspaceSession(
+        session: ActiveWebSession,
+        forceReload: Boolean,
+        clearHistory: Boolean = false
+    ) {
         isWorkspaceMode = true
         allowedProxyOrigin = session.proxyOrigin
+        lastFailedTarget = null
         reconnectErrorMessage = null
         mainFrameLoadFailed = false
-        binding.tvWorkspaceHost.text = session.targetHost.ifBlank {
-            getString(R.string.workspace_default_host)
-        }
+        binding.tvWorkspaceHost.text = resolveDesktopDisplayName(
+            targetOrigin = session.targetOrigin,
+            targetHost = session.targetHost,
+            savedTargets = TsnetController.savedTargets.value
+        )
         binding.viewSetupContainer.isVisible = false
         binding.viewWorkspaceContainer.isVisible = true
         binding.webErrorOverlay.isVisible = false
         latestUiState?.let { renderUiState(it) }
+
+        if (clearHistory) {
+            pendingClearHistory = true
+            binding.webView.clearHistory()
+        }
 
         if (forceReload || currentLoadedUrl != session.proxyUrl) {
             currentLoadedUrl = session.proxyUrl
@@ -1294,6 +1784,8 @@ class MainActivity : AppCompatActivity() {
             allowedProxyOrigin = null
             currentLoadedUrl = null
             mainFrameLoadFailed = false
+            pendingClearHistory = false
+            lastFailedTarget = null
             reconnectErrorMessage = null
             showSetupMode()
             latestUiState?.let { renderUiState(it) }
@@ -1366,18 +1858,33 @@ class MainActivity : AppCompatActivity() {
         showSnackbar(getString(R.string.msg_copied))
     }
 
-    private fun showSnackbar(message: String) {
-        Snackbar.make(binding.mainRoot, message, Snackbar.LENGTH_SHORT).show()
+    private fun showSnackbar(message: String, longDuration: Boolean = false) {
+        val duration = if (longDuration) Snackbar.LENGTH_LONG else Snackbar.LENGTH_SHORT
+        val snackbar = Snackbar.make(binding.mainRoot, message, duration)
+        snackbar.view.findViewById<TextView>(
+            com.google.android.material.R.id.snackbar_text
+        )?.maxLines = 4
+        snackbar.show()
     }
+
+    private data class SavedDesktopsRenderKey(
+        val targets: List<SavedTarget>,
+        val activeOriginKey: String,
+        val probingOriginKey: String,
+        val busy: Boolean
+    )
 
     private data class UiState(
         val snapshot: EngineSnapshot,
-        val savedTarget: SavedTarget?,
+        val savedTargets: List<SavedTarget>,
         val activeSession: ActiveWebSession?,
         val busy: Boolean,
         val isNativeInitialized: Boolean,
         val updateState: UpdateUiState
-    )
+    ) {
+        val latestSavedTarget: SavedTarget?
+            get() = savedTargets.firstOrNull()
+    }
 
     private data class StatusPillStyle(
         val label: String,
@@ -1391,5 +1898,7 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_ALLOWED_PROXY_ORIGIN = "allowed_proxy_origin"
         private const val KEY_CURRENT_LOADED_URL = "current_loaded_url"
         private const val RESUME_RECONNECT_THRESHOLD_MS = 5_000L
+        private const val MENU_DESKTOP_RENAME = 1
+        private const val MENU_DESKTOP_REMOVE = 2
     }
 }

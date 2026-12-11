@@ -33,6 +33,7 @@ class TsnetControllerEngine(
     private val filesDirProvider: () -> String,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val clockMs: () -> Long = { SystemClock.elapsedRealtime() },
+    private val wallClockMs: () -> Long = { System.currentTimeMillis() },
     private val pollFastIntervalMs: Long = POLL_FAST_INTERVAL_MS,
     private val pollRunningIntervalMs: Long = POLL_RUNNING_INTERVAL_MS,
     private val networkNotifyThrottleMs: Long = NETWORK_NOTIFY_THROTTLE_MS
@@ -53,7 +54,10 @@ class TsnetControllerEngine(
     )
     val snapshot: StateFlow<EngineSnapshot> = _snapshot.asStateFlow()
 
-    private val _lastSavedTarget = MutableStateFlow(store.getLastTarget())
+    private val _savedTargets = MutableStateFlow(store.getSavedTargets())
+    val savedTargets: StateFlow<List<SavedTarget>> = _savedTargets.asStateFlow()
+
+    private val _lastSavedTarget = MutableStateFlow(_savedTargets.value.firstOrNull())
     val lastSavedTarget: StateFlow<SavedTarget?> = _lastSavedTarget.asStateFlow()
 
     private val _activeSession = MutableStateFlow<ActiveWebSession?>(null)
@@ -157,8 +161,13 @@ class TsnetControllerEngine(
                 val data = parsed.data
                 val savedOrigin = data.targetOrigin.ifBlank { validated.targetOrigin }
                 val savedHost = data.targetHost.ifBlank { validated.targetHost }
-                store.saveLastTarget(savedOrigin, savedHost)
-                _lastSavedTarget.value = SavedTarget(origin = savedOrigin, host = savedHost)
+                val updatedTargets = store.upsertSavedTarget(
+                    origin = savedOrigin,
+                    host = savedHost,
+                    alias = null,
+                    connectedAtMs = wallClockMs()
+                )
+                updateSavedTargetsState(updatedTargets)
                 _activeSession.value = ActiveWebSession(
                     proxyUrl = data.proxyUrl,
                     proxyOrigin = data.proxyOrigin,
@@ -178,6 +187,24 @@ class TsnetControllerEngine(
         val saved = store.getLastTarget()
             ?: return BridgeResult.Failure(error = "暂无上次连接的桌面记录", code = "no_saved_target")
         return connectQr(saved.origin)
+    }
+
+    fun renameSavedTarget(origin: String, alias: String): List<SavedTarget> {
+        val updated = store.renameSavedTarget(origin, alias)
+        updateSavedTargetsState(updated)
+        return updated
+    }
+
+    suspend fun removeSavedTarget(origin: String): List<SavedTarget> {
+        val updated = store.removeSavedTarget(origin)
+        updateSavedTargetsState(updated)
+        val removedKey = SavedTargetsCodec.normalizeOriginKey(origin)
+        val active = _activeSession.value
+        if (active != null && SavedTargetsCodec.normalizeOriginKey(active.targetOrigin) == removedKey) {
+            _activeSession.value = null
+            disconnectTarget()
+        }
+        return updated
     }
 
     suspend fun disconnectTarget(): BridgeResult<Unit> {
@@ -204,7 +231,7 @@ class TsnetControllerEngine(
                 val raw = withContext(ioDispatcher) { bridge.logoutAndReset() }
                 val parsed = TsnetJsonParser.parseUnit(raw)
                 store.clearLastTarget()
-                _lastSavedTarget.value = null
+                updateSavedTargetsState(emptyList())
                 _activeSession.value = null
                 _snapshot.value = EngineSnapshot(
                     state = EngineState.STOPPED,
@@ -264,6 +291,11 @@ class TsnetControllerEngine(
         cancelPollingLocked()
     }
 
+    private fun updateSavedTargetsState(targets: List<SavedTarget>) {
+        _savedTargets.value = targets
+        _lastSavedTarget.value = targets.firstOrNull()
+    }
+
     private fun ensurePollingLocked(gen: Long) {
         cancelPollingLocked()
         pollingJob = scope.launch {
@@ -319,6 +351,9 @@ object TsnetController {
     val snapshot: StateFlow<EngineSnapshot>
         get() = requireEngine().snapshot
 
+    val savedTargets: StateFlow<List<SavedTarget>>
+        get() = requireEngine().savedTargets
+
     val lastSavedTarget: StateFlow<SavedTarget?>
         get() = requireEngine().lastSavedTarget
 
@@ -371,6 +406,12 @@ object TsnetController {
     suspend fun connectQr(qrRaw: String): BridgeResult<ConnectResult> = requireEngine().connectQr(qrRaw)
 
     suspend fun reconnectLastTarget(): BridgeResult<ConnectResult> = requireEngine().reconnectLastTarget()
+
+    fun renameSavedTarget(origin: String, alias: String): List<SavedTarget> =
+        requireEngine().renameSavedTarget(origin, alias)
+
+    suspend fun removeSavedTarget(origin: String): List<SavedTarget> =
+        requireEngine().removeSavedTarget(origin)
 
     suspend fun disconnectTarget(): BridgeResult<Unit> = requireEngine().disconnectTarget()
 
