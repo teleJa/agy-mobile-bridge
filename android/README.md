@@ -1,13 +1,13 @@
 # Antigravity Mobile Connect — Android Client (`work.tbruce.agymobile`)
 
-Native Android client (`v0.4.3`) embedding Tailscale's user-space Go `tsnet` network stack (`libagytsnet.so`). Connect to your desktop Antigravity Mobile Connect bridge by scanning a QR code — **no external Tailscale VPN app required** on the phone, and **no Google Play Services** dependency.
+Native Android client (`v0.5.0`) embedding Tailscale's user-space Go `tsnet` network stack (`libagytsnet.so`). Connect to your desktop Antigravity Mobile Connect bridge by scanning a QR code — **no external Tailscale VPN app required** on the phone, and **no Google Play Services** dependency.
 
 ## Architecture
 
 - **Application Layer (Kotlin + Material 3 DayNight + WebView)**:
   - `work.tbruce.agymobile.MainActivity`: Dual-mode single Activity:
-    - **Node Status & Connect Screen**: Displays live `tsnet` state (`hostname`, `Tailscale IP`, `MagicDNS`, `Tailnet`), first-time Tailscale browser sign-in flow, QR scanner launch, reconnect to last desktop, manual pairing link input, live log viewer, start/stop `tsnet`, logout & node reset, always-available **Check for Updates** button, and in-app update status card.
-    - **Desktop Workspace WebView**: Compact `44dp` native status bar (live status indicator, desktop hostname, update badge, refresh / scan / status actions) above a full-screen WebView restricted strictly to the local loopback reverse-proxy origin (`http://agy-<hash>.localhost:<port>`). External links open in the system browser, and returning from background after >5s triggers network re-probing and wakes the WebSocket stream.
+    - **Node Status & Connect Screen**: Displays live `tsnet` state (`hostname`, `Tailscale IP`, `MagicDNS`, `Tailnet`), first-time Tailscale browser sign-in flow, QR scanner launch, **Multi-Desktop Saved List** (persisted up to 20 paired desktops with custom aliases, reachability pre-probing, rename/remove management, and automatic legacy single-target migration), manual pairing link input, live log viewer, start/stop `tsnet`, logout & node reset, always-available **Check for Updates** button, and in-app update status card.
+    - **Desktop Workspace WebView**: Compact `44dp` native status bar (live status indicator, clickable desktop title opening a **1-Tap Desktop Switcher** bottom sheet that probes target reachability before switching and preserves per-desktop isolated session cookies, update badge, refresh / scan / status actions) above a full-screen WebView restricted strictly to the local loopback reverse-proxy origin (`http://agy-<hash>.localhost:<port>`). External links open in the system browser, and returning from background after >5s triggers network re-probing and wakes the WebSocket stream.
   - `work.tbruce.agymobile.service.TsnetForegroundService`: `connectedDevice` `START_STICKY` foreground service with a low-priority persistent notification displaying node status and a **Stop** action.
   - `work.tbruce.agymobile.qr.QrCaptureActivity`: Fully offline portrait QR scanner powered by `zxing-android-embedded` with distinct handling for temporary vs. permanent camera permission denial.
   - `work.tbruce.agymobile.tsnet.*`: Frozen JNI contract `TsnetNative` (13 symbols: 9 node/proxy controls + 4 auto-update APIs), testable `TsnetBridge` abstraction, strict QR payload pre-validation, JSON parser, and debounced `TsnetController`.
@@ -33,7 +33,7 @@ Native Android client (`v0.4.3`) embedding Tailscale's user-space Go `tsnet` net
 
 ## Versioning, Persistent Signing & Automated Releases
 
-- Default version in `app/build.gradle.kts`: `versionCode = 7`, `versionName = "0.4.3"` (shown in the app footer as `v<versionName> (build <versionCode>)`).
+- Default version in `app/build.gradle.kts`: `versionCode = 8`, `versionName = "0.5.0"` (shown in the app footer as `v<versionName> (build <versionCode>)`).
 - Override versions via Gradle properties without editing source files:
 
 ```bash
@@ -48,7 +48,7 @@ Native Android client (`v0.4.3`) embedding Tailscale's user-space Go `tsnet` net
 ```bash
 node android/scripts/sign-release-manifest.mjs \
   --verify latest.json \
-  --apk agy-mobile-connect-v0.4.3-arm64.apk
+  --apk agy-mobile-connect-v0.5.0-arm64.apk
 ```
 
 ## Security Hardening
@@ -95,8 +95,8 @@ Common options:
 # Build with persistent signing and publish update package to desktop bridge updates/ dir
 ./android/scripts/build-local.sh \
   --persistent-signing \
-  --version-code 7 \
-  --version-name 0.4.3 \
+  --version-code 8 \
+  --version-name 0.5.0 \
   --notes "Release notes" \
   --publish
 
@@ -112,8 +112,8 @@ To offload NDK and Gradle compilation to a separate macOS or Linux build host:
 ./android/scripts/build-remote.sh --host user@<remote-host>
 # Or with env vars:
 REMOTE_HOST=user@<remote-host> ./android/scripts/build-remote.sh \
-  --version-code 7 \
-  --version-name 0.4.3 \
+  --version-code 8 \
+  --version-name 0.5.0 \
   --notes "Release notes"
 ```
 

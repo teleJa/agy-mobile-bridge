@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "agy-mobile-bridge",
   "displayName": "Mobile Connect",
-  "version": "0.4.3",
+  "version": "0.5.0",
   "description": "Connect your mobile phone to desktop Antigravity by scanning a QR code over private Tailscale Serve HTTPS.",
   "homepage": "https://github.com/teleJa/agy-mobile-bridge",
   "repository": "https://github.com/teleJa/agy-mobile-bridge",

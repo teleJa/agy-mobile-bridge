@@ -5,7 +5,7 @@
 [![CI](https://github.com/teleJa/agy-mobile-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/teleJa/agy-mobile-bridge/actions/workflows/ci.yml)
 [![Release APK](https://github.com/teleJa/agy-mobile-bridge/actions/workflows/release-apk.yml/badge.svg)](https://github.com/teleJa/agy-mobile-bridge/actions/workflows/release-apk.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-[![Version](https://img.shields.io/badge/version-v0.4.3-brightgreen.svg)](https://github.com/teleJa/agy-mobile-bridge/releases)
+[![Version](https://img.shields.io/badge/version-v0.5.0-brightgreen.svg)](https://github.com/teleJa/agy-mobile-bridge/releases)
 
 **Antigravity Mobile Connect（`agy-mobile-bridge`）** 是一款面向 **Google Antigravity（Antigravity 2.0）** 的开源、自托管手机远程控制桥接工具。它基于官方 **Antigravity Plugin Sidecar + MCP App** 规范构建，配套内置用户态 Go `tsnet` 的原生 **Android 客户端**（不占用手机系统 VPN 槽位、免装外部 Tailscale App 与 Google Play 服务），也支持同一 Tailscale Tailnet 下的 iOS 及任意手机浏览器。桌面端一键扫码即可实时同步对话、思考与工具步骤、产出物与只读 Git Diff —— **零云端中转**、**零公网端口暴露**、**零 CDP / Electron 魔改**。
 
@@ -58,7 +58,7 @@
 | 模块 | 能力说明 |
 | ---- | -------- |
 | **桌面端控制面板** | 官方 MCP App 深度集成在左侧栏 **Plugins → Mobile Connect**（全宽视图）及对话右侧栏（`+` 菜单）。支持一键启停、刷新二维码、**持久化默认新建模型设置**（与手机端实时 WebSocket 双向同步）、切换只读监控模式，以及单设备/全部设备即时吊销。 |
-| **免 VPN Android 客户端** | 原生 Kotlin + Material 3 DayNight + WebView 客户端（`work.tbruce.agymobile`），内置 Go `tsnet`（`libagytsnet.so`）与离线 ZXing 扫码器，不占用系统 VPN 通道、零 Google Play Services 依赖。 |
+| **免 VPN Android 客户端** | 原生 Kotlin + Material 3 DayNight + WebView 客户端（`work.tbruce.agymobile`），内置 Go `tsnet`（`libagytsnet.so`）与离线 ZXing 扫码器，不占用系统 VPN 通道、零 Google Play Services 依赖；支持**多桌面列表、自定义备注与顶栏一键切换**（切换前预探测目标在线状态，保留各自独立会话 Cookie）。 |
 | **零弹窗移动 ChatUI** | ChatGPT/Claude 风格现代移动端工作台（Android WebView 或同一 Tailnet 下任意手机浏览器）：打开即达**零弹窗新建对话画布**（底部集成项目与模型胶囊 + 快捷卡片），通过**左侧滑出历史抽屉**切换分组对话，按需呼出**工作区底部抽屉**查阅产出物与只读 `git diff`。 |
 | **桌面对话实时同步** | 使用桌面/手机同步的默认模型或临时指定模型发起新对话、通过 `agentapi send-message` 追加后续指令、基于 `transcript.jsonl` 增量推送思考/工具步骤与运行状态、预览 Markdown/图片产出物并查看项目只读 `git diff`。 |
 | **应用内自动更新** | 默认直连 [GitHub Releases](https://github.com/teleJa/agy-mobile-bridge/releases)（无需先登录 `tsnet` 或扫码配对桌面），对 `latest.json` 执行 **Ed25519 签名校验**、对 APK 执行双重 `SHA-256` 与**签名证书固定校验**，通过系统 `PackageInstaller` 平滑升级；同时保留经 `tsnet` 桌面端自托管更新作为可选回退通道。 |

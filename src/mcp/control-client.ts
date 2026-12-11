@@ -104,7 +104,7 @@ export function readControlBridgeInfo(
       port,
       token,
       startedAt: typeof obj.startedAt === 'string' ? obj.startedAt : '',
-      version: typeof obj.version === 'string' ? obj.version : '0.4.3',
+      version: typeof obj.version === 'string' ? obj.version : '0.5.0',
     },
   };
 }
