@@ -12,6 +12,7 @@ import type {
   PairExchangeResponse,
   ProjectSummary,
   SessionMeResponse,
+  TranscriptImage,
   WsServerEvent,
 } from '../shared/types.js';
 import {
@@ -671,7 +672,10 @@ export function App() {
   }, [navigate, projects, session?.defaultProjectMode]);
 
   const handleCreatedConversation = useCallback(
-    (conv: ConversationSummary, meta: { prompt: string; model: string }) => {
+    (
+      conv: ConversationSummary,
+      meta: { prompt: string; model: string; images?: TranscriptImage[] },
+    ) => {
       if (session?.defaultProjectMode === 'remember_last') {
         saveLastProjectId(draftProjectId);
       }
@@ -682,6 +686,7 @@ export function App() {
       setOptimisticPrompt({
         conversationId: conv.id,
         prompt: meta.prompt,
+        images: meta.images,
         model: meta.model,
         createdAt: new Date().toISOString(),
       });

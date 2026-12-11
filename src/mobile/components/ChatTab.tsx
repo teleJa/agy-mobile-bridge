@@ -4,6 +4,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ClipboardEvent,
   type KeyboardEvent,
 } from 'react';
 import type {
@@ -12,13 +13,27 @@ import type {
   TranscriptEntry,
   TranscriptImage,
 } from '../../shared/types.js';
-import { getFriendlyErrorMessage, sendMessage } from '../api.js';
+import {
+  getFriendlyErrorMessage,
+  sendMessage,
+  uploadConversationImage,
+} from '../api.js';
 import {
   formatClockTime,
   formatCompactNumber,
   getModelShortLabel,
   safeJsonPretty,
 } from '../utils.js';
+import {
+  createPendingImageItems,
+  extractClipboardImageFiles,
+  getUserBubbleLayout,
+  prepareImageForUpload,
+  revokePendingImages,
+  validateAndFilterImageFiles,
+  type PendingImageItem,
+} from '../utils/image-upload.js';
+import { AttachImageButton, ComposerAttachments } from './ComposerAttachments.js';
 import {
   IconAlert,
   IconArrowDown,
@@ -41,8 +56,18 @@ import {
 export interface OptimisticPromptHint {
   conversationId: string;
   prompt: string;
+  images?: TranscriptImage[];
   model?: string;
   createdAt: string;
+}
+
+interface OptimisticSentMessage {
+  id: string;
+  conversationId: string;
+  content: string;
+  images: TranscriptImage[];
+  createdAt: string;
+  baselineStep: number;
 }
 
 interface ChatTabProps {
@@ -148,14 +173,13 @@ function MessageItem({
   const timeText = formatClockTime(entry.createdAt);
 
   if (entry.role === 'user') {
-    const userImages = entry.images ?? [];
-    const hasText = Boolean(entry.content && entry.content.trim().length > 0);
+    const layout = getUserBubbleLayout(entry);
     return (
       <div className="msg-row msg-row-user">
-        <div className="user-bubble">
-          {userImages.length > 0 && (
-            <div className={`user-images-grid ${userImages.length > 1 ? 'is-multi' : ''}`}>
-              {userImages.map((img, i) => (
+        <div className={`user-bubble ${layout.isImageOnly ? 'is-image-only' : ''}`}>
+          {layout.hasImages && (
+            <div className={`user-images-grid ${layout.images.length > 1 ? 'is-multi' : ''}`}>
+              {layout.images.map((img, i) => (
                 <UserImageThumb
                   key={`${entry.stepIndex}-uimg-${i}-${img.src}`}
                   image={img}
@@ -165,7 +189,7 @@ function MessageItem({
               ))}
             </div>
           )}
-          {hasText && <div className="msg-user-text">{entry.content}</div>}
+          {layout.hasText && <div className="msg-user-text">{entry.content}</div>}
           <div className="user-meta">
             {entry.viaMobile && (
               <span className="via-mobile-chip">
@@ -356,8 +380,11 @@ export function ChatTab({
   onMessageSent,
 }: ChatTabProps) {
   const [draft, setDraft] = useState('');
+  const [pendingImages, setPendingImages] = useState<PendingImageItem[]>([]);
   const [sending, setSending] = useState(false);
+  const [sendStatus, setSendStatus] = useState<string | null>(null);
   const [sendError, setSendError] = useState<string | null>(null);
+  const [optimisticSent, setOptimisticSent] = useState<OptimisticSentMessage | null>(null);
   const [hasUnreadBelow, setHasUnreadBelow] = useState(false);
   const [lightboxImage, setLightboxImage] = useState<LightboxImage | null>(null);
 
@@ -365,10 +392,20 @@ export function ChatTab({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const nearBottomRef = useRef(true);
   const prevLastStepRef = useRef<number>(-1);
+  const latestStepRef = useRef<number>(-1);
   const initialScrolledRef = useRef(false);
+  const pendingImagesRef = useRef<PendingImageItem[]>([]);
+  const activeConvIdRef = useRef(conversationId);
+  const sendAbortRef = useRef<AbortController | null>(null);
+  const sendGenerationRef = useRef(0);
+
+  pendingImagesRef.current = pendingImages;
+  activeConvIdRef.current = conversationId;
+  latestStepRef.current = entries.length > 0 ? entries[entries.length - 1].stepIndex : -1;
 
   const showOptimistic =
     entries.length === 0 &&
+    !optimisticSent &&
     Boolean(optimisticPrompt && optimisticPrompt.conversationId === conversationId);
 
   const lastKnownModel = useMemo(() => {
@@ -383,15 +420,48 @@ export function ChatTab({
     return getModelShortLabel(defaultModel);
   }, [entries, optimisticPrompt, conversationId, defaultModel]);
 
-  // Reset scroll tracking when switching conversation
+  // Abort any in-flight upload and revoke remaining object URLs on unmount
   useEffect(() => {
+    return () => {
+      sendGenerationRef.current += 1;
+      sendAbortRef.current?.abort();
+      sendAbortRef.current = null;
+      revokePendingImages(pendingImagesRef.current);
+    };
+  }, []);
+
+  // Reset scroll tracking, abort in-flight uploads, & clear pending images when switching conversation
+  useEffect(() => {
+    sendGenerationRef.current += 1;
+    sendAbortRef.current?.abort();
+    sendAbortRef.current = null;
     initialScrolledRef.current = false;
     prevLastStepRef.current = -1;
     nearBottomRef.current = true;
     setHasUnreadBelow(false);
+    setSending(false);
     setSendError(null);
+    setSendStatus(null);
+    setOptimisticSent(null);
     setLightboxImage(null);
+    if (pendingImagesRef.current.length > 0) {
+      revokePendingImages(pendingImagesRef.current);
+      setPendingImages([]);
+    }
   }, [conversationId]);
+
+  // Clear transient optimistic sent bubble as soon as transcript catches up
+  useEffect(() => {
+    if (!optimisticSent) return;
+    if (optimisticSent.conversationId !== conversationId) {
+      setOptimisticSent(null);
+      return;
+    }
+    const lastStep = entries.length > 0 ? entries[entries.length - 1].stepIndex : -1;
+    if (lastStep > optimisticSent.baselineStep) {
+      setOptimisticSent(null);
+    }
+  }, [entries, conversationId, optimisticSent]);
 
   const scrollToBottom = useCallback((behavior: ScrollBehavior = 'smooth') => {
     const el = scrollRef.current;
@@ -440,22 +510,174 @@ export function ChatTab({
     }
   };
 
+  const canUploadImage =
+    !readOnly && capabilities.sendMessage && capabilities.uploadImage;
+
+  const handleAddImageFiles = (files: FileList | File[]) => {
+    if (!canUploadImage || sending) return;
+    const { accepted, warnings } = validateAndFilterImageFiles(
+      files,
+      pendingImagesRef.current.length,
+    );
+    if (accepted.length > 0) {
+      const nextItems = createPendingImageItems(accepted);
+      setPendingImages((prev) => [...prev, ...nextItems]);
+    }
+    if (warnings.length > 0) {
+      setSendError(warnings[0]);
+    } else if (accepted.length > 0) {
+      setSendError(null);
+    }
+  };
+
+  const handleRemoveImage = (id: string) => {
+    if (sending) return;
+    const target = pendingImagesRef.current.find((item) => item.id === id);
+    if (target) {
+      revokePendingImages([target]);
+    }
+    setPendingImages((prev) => prev.filter((item) => item.id !== id));
+    setSendError(null);
+  };
+
+  const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    if (!canUploadImage || sending) return;
+    const files = extractClipboardImageFiles(e.clipboardData);
+    if (files.length > 0) {
+      e.preventDefault();
+      handleAddImageFiles(files);
+    }
+  };
+
   const handleSend = async () => {
     const text = draft.trim();
-    if (!text || sending || readOnly || !capabilities.sendMessage) return;
+    const currentImages = pendingImagesRef.current;
+    if (
+      (!text && currentImages.length === 0) ||
+      sending ||
+      readOnly ||
+      !capabilities.sendMessage
+    ) {
+      return;
+    }
+
+    const targetConvId = conversationId;
+    const gen = sendGenerationRef.current + 1;
+    sendGenerationRef.current = gen;
+    sendAbortRef.current?.abort();
+    const abortController = new AbortController();
+    sendAbortRef.current = abortController;
+    const isStale = () =>
+      sendGenerationRef.current !== gen || activeConvIdRef.current !== targetConvId;
 
     setSending(true);
     setSendError(null);
+
     try {
-      await sendMessage(conversationId, text);
+      const totalImages = currentImages.length;
+      const attachments: string[] = [];
+      const uploadedImages: TranscriptImage[] = [];
+
+      for (let i = 0; i < currentImages.length; i += 1) {
+        const item = currentImages[i];
+        if (item.uploadedFileName) {
+          attachments.push(item.uploadedFileName);
+          uploadedImages.push({
+            src: item.uploadedMediaUrl || item.uploadedFileName,
+            alt: item.name,
+          });
+          continue;
+        }
+
+        if (isStale()) return;
+        setSendStatus(`上传图片 ${i + 1}/${totalImages}…`);
+        setPendingImages((prev) =>
+          prev.map((it) =>
+            it.id === item.id ? { ...it, status: 'uploading', error: undefined } : it,
+          ),
+        );
+
+        try {
+          const prepared = await prepareImageForUpload(item.file);
+          if (isStale()) return;
+          const uploaded = await uploadConversationImage(targetConvId, prepared.blob, {
+            mimeType: prepared.mimeType,
+            fileName: prepared.fileName,
+            signal: abortController.signal,
+          });
+          if (isStale()) return;
+
+          attachments.push(uploaded.fileName);
+          uploadedImages.push({
+            src: uploaded.mediaUrl,
+            alt: item.name,
+          });
+          setPendingImages((prev) =>
+            prev.map((it) =>
+              it.id === item.id
+                ? {
+                    ...it,
+                    status: 'uploaded',
+                    uploadedFileName: uploaded.fileName,
+                    uploadedMediaUrl: uploaded.mediaUrl,
+                    error: undefined,
+                  }
+                : it,
+            ),
+          );
+        } catch (uploadErr) {
+          if (isStale()) return;
+          const friendly = getFriendlyErrorMessage(uploadErr);
+          setPendingImages((prev) =>
+            prev.map((it) =>
+              it.id === item.id ? { ...it, status: 'error', error: friendly } : it,
+            ),
+          );
+          throw uploadErr;
+        }
+      }
+
+      if (isStale()) return;
+      setSendStatus('发送中…');
+      const baselineStep = latestStepRef.current;
+
+      await sendMessage(
+        targetConvId,
+        text,
+        attachments.length > 0 ? { attachments } : undefined,
+      );
+
+      if (isStale()) return;
       setDraft('');
+      revokePendingImages(pendingImagesRef.current);
+      setPendingImages([]);
+
+      if (latestStepRef.current <= baselineStep) {
+        setOptimisticSent({
+          id: `opt-${Date.now()}`,
+          conversationId: targetConvId,
+          content: text,
+          images: uploadedImages,
+          createdAt: new Date().toISOString(),
+          baselineStep,
+        });
+      }
+
       nearBottomRef.current = true;
       onMessageSent();
       requestAnimationFrame(() => scrollToBottom('smooth'));
     } catch (err) {
-      setSendError(getFriendlyErrorMessage(err));
+      if (!isStale()) {
+        setSendError(getFriendlyErrorMessage(err));
+      }
     } finally {
-      setSending(false);
+      if (sendAbortRef.current === abortController) {
+        sendAbortRef.current = null;
+      }
+      if (!isStale()) {
+        setSending(false);
+        setSendStatus(null);
+      }
     }
   };
 
@@ -468,7 +690,22 @@ export function ChatTab({
 
   const isRunning = runState === 'RUN_STATE_RUNNING' || showOptimistic;
   const isCancelling = runState === 'RUN_STATE_CANCELLING';
-  const canSend = !sending && draft.trim().length > 0;
+  const canSend =
+    !sending && (draft.trim().length > 0 || pendingImages.length > 0);
+  const optimisticLayout =
+    showOptimistic && optimisticPrompt
+      ? getUserBubbleLayout({
+          content: optimisticPrompt.prompt,
+          images: optimisticPrompt.images,
+        })
+      : null;
+  const optimisticSentLayout =
+    optimisticSent && optimisticSent.conversationId === conversationId
+      ? getUserBubbleLayout({
+          content: optimisticSent.content,
+          images: optimisticSent.images,
+        })
+      : null;
 
   return (
     <div className="chat-layout">
@@ -503,10 +740,30 @@ export function ChatTab({
             </div>
           )}
 
-          {showOptimistic && optimisticPrompt ? (
+          {showOptimistic && optimisticPrompt && optimisticLayout ? (
             <div className="msg-row msg-row-user">
-              <div className="user-bubble">
-                <div className="msg-user-text">{optimisticPrompt.prompt}</div>
+              <div
+                className={`user-bubble ${optimisticLayout.isImageOnly ? 'is-image-only' : ''}`}
+              >
+                {optimisticLayout.hasImages && (
+                  <div
+                    className={`user-images-grid ${
+                      optimisticLayout.images.length > 1 ? 'is-multi' : ''
+                    }`}
+                  >
+                    {optimisticLayout.images.map((img, i) => (
+                      <UserImageThumb
+                        key={`opt-init-uimg-${i}-${img.src}`}
+                        image={img}
+                        conversationId={conversationId}
+                        onOpenImage={setLightboxImage}
+                      />
+                    ))}
+                  </div>
+                )}
+                {optimisticLayout.hasText && (
+                  <div className="msg-user-text">{optimisticPrompt.prompt}</div>
+                )}
                 <div className="user-meta">
                   <span className="via-mobile-chip">
                     <IconSmartphone size={11} />
@@ -518,7 +775,7 @@ export function ChatTab({
                 </div>
               </div>
             </div>
-          ) : loading && entries.length === 0 ? (
+          ) : loading && entries.length === 0 && !optimisticSentLayout ? (
             <div className="skeleton-list" aria-label="正在加载对话记录">
               {[0, 1, 2].map((i) => (
                 <div key={i} className="skeleton-card">
@@ -528,7 +785,7 @@ export function ChatTab({
                 </div>
               ))}
             </div>
-          ) : entries.length === 0 ? (
+          ) : entries.length === 0 && !optimisticSentLayout ? (
             <div className="empty-state">
               <div className="empty-title">暂无对话消息</div>
               <div className="empty-desc">
@@ -546,6 +803,43 @@ export function ChatTab({
                 onOpenImage={setLightboxImage}
               />
             ))
+          )}
+
+          {optimisticSent && optimisticSentLayout && (
+            <div className="msg-row msg-row-user">
+              <div
+                className={`user-bubble ${optimisticSentLayout.isImageOnly ? 'is-image-only' : ''}`}
+              >
+                {optimisticSentLayout.hasImages && (
+                  <div
+                    className={`user-images-grid ${
+                      optimisticSentLayout.images.length > 1 ? 'is-multi' : ''
+                    }`}
+                  >
+                    {optimisticSentLayout.images.map((img, i) => (
+                      <UserImageThumb
+                        key={`${optimisticSent.id}-uimg-${i}-${img.src}`}
+                        image={img}
+                        conversationId={conversationId}
+                        onOpenImage={setLightboxImage}
+                      />
+                    ))}
+                  </div>
+                )}
+                {optimisticSentLayout.hasText && (
+                  <div className="msg-user-text">{optimisticSent.content}</div>
+                )}
+                <div className="user-meta">
+                  <span className="via-mobile-chip">
+                    <IconSmartphone size={11} />
+                    <span>来自手机</span>
+                  </span>
+                  <span className="msg-time-on-accent">
+                    {formatClockTime(optimisticSent.createdAt) || '刚刚'}
+                  </span>
+                </div>
+              </div>
+            </div>
           )}
 
           {isRunning && (
@@ -596,36 +890,64 @@ export function ChatTab({
             </div>
           ) : (
             <div className="composer-card">
+              <ComposerAttachments
+                items={pendingImages}
+                disabled={sending}
+                statusText={sendStatus}
+                onRemove={handleRemoveImage}
+              />
               <textarea
                 ref={textareaRef}
                 className="composer-textarea"
-                placeholder="继续发消息给桌面 Antigravity..."
+                placeholder={
+                  pendingImages.length > 0
+                    ? '补充图片说明，或直接发送…'
+                    : '继续发消息给桌面 Antigravity...'
+                }
                 rows={1}
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
                 onKeyDown={handleKeyDown}
+                onPaste={handlePaste}
                 disabled={sending}
                 aria-label="追加指令"
               />
               <div className="composer-toolbar">
                 <div className="ctx-muted-meta">
-                  <span className="ctx-muted-item">{lastKnownModel}</span>
-                  <span className="ctx-muted-dot" aria-hidden="true">·</span>
-                  <span className="ctx-muted-item">{projectName || '未归属项目'}</span>
-                </div>
-                <button
-                  type="button"
-                  className={`send-circle-btn ${canSend ? 'ready' : ''}`}
-                  onClick={() => void handleSend()}
-                  disabled={!canSend}
-                  aria-label={sending ? '正在发送消息' : '发送消息'}
-                >
-                  {sending ? (
-                    <span className="btn-spinner" aria-hidden="true" />
+                  {sendStatus ? (
+                    <span className="ctx-muted-status" role="status" aria-live="polite">
+                      {sendStatus}
+                    </span>
                   ) : (
-                    <IconArrowUp size={18} strokeWidth={2.5} />
+                    <>
+                      <span className="ctx-muted-item">{lastKnownModel}</span>
+                      <span className="ctx-muted-dot" aria-hidden="true">·</span>
+                      <span className="ctx-muted-item">{projectName || '未归属项目'}</span>
+                    </>
                   )}
-                </button>
+                </div>
+                <div className="composer-actions">
+                  {canUploadImage && (
+                    <AttachImageButton
+                      count={pendingImages.length}
+                      disabled={sending}
+                      onFilesSelected={handleAddImageFiles}
+                    />
+                  )}
+                  <button
+                    type="button"
+                    className={`send-circle-btn ${canSend ? 'ready' : ''}`}
+                    onClick={() => void handleSend()}
+                    disabled={!canSend}
+                    aria-label={sendStatus || (sending ? '正在发送消息' : '发送消息')}
+                  >
+                    {sending ? (
+                      <span className="btn-spinner" aria-hidden="true" />
+                    ) : (
+                      <IconArrowUp size={18} strokeWidth={2.5} />
+                    )}
+                  </button>
+                </div>
               </div>
             </div>
           )}

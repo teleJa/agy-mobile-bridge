@@ -40,6 +40,7 @@ function createMinimalBackend(): SessionBackend {
       readGitDiff: true,
       toolApprovals: false,
       interactiveQuestions: false,
+      uploadImage: true,
     },
     async listProjects() {
       return [];

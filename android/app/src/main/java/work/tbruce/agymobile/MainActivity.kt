@@ -19,6 +19,7 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.webkit.CookieManager
+import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -35,12 +36,15 @@ import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.ColorRes
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.PopupMenu
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.isVisible
@@ -56,6 +60,9 @@ import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.textfield.TextInputLayout
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
+import java.io.File
+import java.io.IOException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import work.tbruce.agymobile.databinding.ActivityMainBinding
@@ -74,6 +81,8 @@ import work.tbruce.agymobile.update.AppUpdater
 import work.tbruce.agymobile.update.UpdateJsonParser
 import work.tbruce.agymobile.update.UpdateUiPhase
 import work.tbruce.agymobile.update.UpdateUiState
+import work.tbruce.agymobile.web.PendingFileChooser
+import work.tbruce.agymobile.web.WebFileChooserHelper
 import work.tbruce.agymobile.web.WebNavigationPolicy
 import work.tbruce.agymobile.web.WebOriginPolicy
 
@@ -94,6 +103,11 @@ class MainActivity : AppCompatActivity() {
     private var latestUiState: UiState? = null
     private var lastRenderedDesktopsKey: SavedDesktopsRenderKey? = null
     private var activeSwitcherDialog: BottomSheetDialog? = null
+    private val pendingFileChooser = PendingFileChooser<Array<Uri>>()
+    private var pendingFileChooserAllowMultiple: Boolean = false
+    private var pendingCameraFile: File? = null
+    private var pendingCameraUri: Uri? = null
+    private var activeFileChooserDialog: AlertDialog? = null
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -134,6 +148,78 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val pickMultipleImagesLauncher = registerForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(WebFileChooserHelper.MAX_SELECTED_IMAGES)
+    ) { uris ->
+        val selected = WebFileChooserHelper.clampSelection(
+            uris = uris,
+            allowMultiple = pendingFileChooserAllowMultiple
+        )
+        pendingFileChooser.deliver(selected)
+    }
+
+    private val pickSingleImageLauncher = registerForActivityResult(
+        ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        val selected = WebFileChooserHelper.clampSelection(
+            uris = listOfNotNull(uri),
+            allowMultiple = false
+        )
+        pendingFileChooser.deliver(selected)
+    }
+
+    private val openDocumentLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val uris = WebFileChooserHelper.extractUrisFromDocumentIntent(
+            resultCode = result.resultCode,
+            data = result.data
+        )
+        val selected = WebFileChooserHelper.clampSelection(
+            uris = uris,
+            allowMultiple = pendingFileChooserAllowMultiple
+        )
+        pendingFileChooser.deliver(selected)
+    }
+
+    private val takePictureLauncher = registerForActivityResult(
+        ActivityResultContracts.TakePicture()
+    ) { success ->
+        val capturedUri = pendingCameraUri
+        val capturedFile = pendingCameraFile
+        if (success && capturedUri != null && (capturedFile == null || (capturedFile.exists() && capturedFile.length() > 0L))) {
+            pendingCameraFile = null
+            pendingCameraUri = null
+            pendingFileChooser.deliver(arrayOf(capturedUri))
+        } else {
+            cleanupPendingCameraFile()
+            pendingFileChooser.cancel()
+        }
+    }
+
+    private val cameraForUploadPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            if (pendingFileChooser.hasPending()) {
+                launchCameraForUpload()
+            } else {
+                showSnackbar(getString(R.string.msg_upload_camera_granted_retry))
+            }
+        } else {
+            pendingFileChooser.cancel()
+            val shouldExplain = ActivityCompat.shouldShowRequestPermissionRationale(
+                this,
+                Manifest.permission.CAMERA
+            )
+            if (shouldExplain) {
+                showUploadCameraRationaleDialog()
+            } else {
+                showUploadCameraPermanentlyDeniedDialog()
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
@@ -156,6 +242,11 @@ class MainActivity : AppCompatActivity() {
         observeControllerState()
 
         requestNotificationPermissionIfNeeded()
+        lifecycleScope.launch(Dispatchers.IO) {
+            WebFileChooserHelper.pruneStaleCameraUploads(
+                WebFileChooserHelper.getCameraUploadsDir(cacheDir)
+            )
+        }
 
         if (savedInstanceState != null) {
             isWorkspaceMode = savedInstanceState.getBoolean(KEY_WORKSPACE_MODE, false)
@@ -254,6 +345,10 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         activeSwitcherDialog?.dismiss()
         activeSwitcherDialog = null
+        activeFileChooserDialog?.dismiss()
+        activeFileChooserDialog = null
+        cleanupPendingCameraFile()
+        pendingFileChooser.cancel()
         binding.webView.stopLoading()
         binding.webView.webChromeClient = null
         binding.webView.webViewClient = WebViewClient()
@@ -336,6 +431,36 @@ class MainActivity : AppCompatActivity() {
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
                 binding.webProgressBar.progress = newProgress
                 binding.webProgressBar.isVisible = newProgress in 1..99
+            }
+
+            override fun onShowFileChooser(
+                webView: WebView?,
+                filePathCallback: ValueCallback<Array<Uri>>?,
+                fileChooserParams: FileChooserParams?
+            ): Boolean {
+                if (filePathCallback == null) {
+                    return false
+                }
+                val allowMultiple = WebFileChooserHelper.isMultipleAllowed(
+                    fileChooserParams?.mode ?: FileChooserParams.MODE_OPEN
+                )
+                val isImageRequest = WebFileChooserHelper.isImageUploadRequest(
+                    fileChooserParams?.acceptTypes
+                )
+
+                activeFileChooserDialog?.dismiss()
+                activeFileChooserDialog = null
+                cleanupPendingCameraFile()
+
+                pendingFileChooserAllowMultiple = allowMultiple
+                pendingFileChooser.begin(filePathCallback)
+
+                if (isImageRequest) {
+                    showImageUploadChooserDialog(allowMultiple, filePathCallback)
+                } else {
+                    launchOpenDocumentFallback(allowMultiple = allowMultiple, imageOnly = false)
+                }
+                return true
             }
         }
 
@@ -1816,17 +1941,197 @@ class MainActivity : AppCompatActivity() {
             .setMessage(R.string.dialog_camera_denied_msg)
             .setNegativeButton(R.string.dialog_action_cancel, null)
             .setPositiveButton(R.string.dialog_open_settings) { _, _ ->
-                val intent = Intent(
-                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                    Uri.fromParts("package", packageName, null)
-                )
-                try {
-                    startActivity(intent)
-                } catch (_: ActivityNotFoundException) {
-                    showSnackbar(getString(R.string.msg_no_browser))
-                }
+                openAppDetailsSettings()
             }
             .show()
+    }
+
+    private fun showImageUploadChooserDialog(
+        allowMultiple: Boolean,
+        filePathCallback: ValueCallback<Array<Uri>>
+    ) {
+        if (isFinishing || isDestroyed) {
+            pendingFileChooser.cancelIfCurrent(filePathCallback)
+            return
+        }
+        var choiceMade = false
+        val options = arrayOf(
+            getString(R.string.file_chooser_option_gallery),
+            getString(R.string.file_chooser_option_camera)
+        )
+        val dialog = MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.file_chooser_title)
+            .setItems(options) { _, which ->
+                choiceMade = true
+                when (which) {
+                    0 -> launchImagePicker(allowMultiple)
+                    1 -> ensureCameraPermissionAndCapture()
+                    else -> pendingFileChooser.cancelIfCurrent(filePathCallback)
+                }
+            }
+            .setNegativeButton(R.string.dialog_action_cancel) { _, _ ->
+                pendingFileChooser.cancelIfCurrent(filePathCallback)
+            }
+            .setOnCancelListener {
+                if (!choiceMade) {
+                    pendingFileChooser.cancelIfCurrent(filePathCallback)
+                }
+            }
+            .setOnDismissListener { dismissed ->
+                if (activeFileChooserDialog === dismissed) {
+                    activeFileChooserDialog = null
+                }
+                if (!choiceMade) {
+                    pendingFileChooser.cancelIfCurrent(filePathCallback)
+                }
+            }
+            .create()
+
+        activeFileChooserDialog = dialog
+        dialog.show()
+    }
+
+    private fun launchImagePicker(allowMultiple: Boolean) {
+        if (!pendingFileChooser.hasPending()) return
+        val request = PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+        try {
+            if (allowMultiple) {
+                pickMultipleImagesLauncher.launch(request)
+            } else {
+                pickSingleImageLauncher.launch(request)
+            }
+        } catch (_: ActivityNotFoundException) {
+            launchOpenDocumentFallback(allowMultiple = allowMultiple, imageOnly = true)
+        } catch (_: Exception) {
+            launchOpenDocumentFallback(allowMultiple = allowMultiple, imageOnly = true)
+        }
+    }
+
+    private fun launchOpenDocumentFallback(allowMultiple: Boolean, imageOnly: Boolean) {
+        if (!pendingFileChooser.hasPending()) return
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = if (imageOnly) "image/*" else "*/*"
+            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, allowMultiple)
+        }
+        try {
+            openDocumentLauncher.launch(intent)
+        } catch (_: ActivityNotFoundException) {
+            pendingFileChooser.cancel()
+            showSnackbar(getString(R.string.msg_file_chooser_no_picker))
+        } catch (_: Exception) {
+            pendingFileChooser.cancel()
+            showSnackbar(getString(R.string.msg_file_chooser_no_picker))
+        }
+    }
+
+    private fun ensureCameraPermissionAndCapture() {
+        if (!pendingFileChooser.hasPending()) return
+        val granted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+
+        if (granted) {
+            launchCameraForUpload()
+            return
+        }
+
+        val previouslyRequested = TsnetController.store.wasCameraPermissionRequested()
+        val shouldExplain = ActivityCompat.shouldShowRequestPermissionRationale(
+            this,
+            Manifest.permission.CAMERA
+        )
+
+        if (previouslyRequested && !shouldExplain) {
+            pendingFileChooser.cancel()
+            showUploadCameraPermanentlyDeniedDialog()
+        } else {
+            TsnetController.store.markCameraPermissionRequested()
+            cameraForUploadPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    private fun launchCameraForUpload() {
+        if (!pendingFileChooser.hasPending()) return
+        cleanupPendingCameraFile()
+        val tempFile = try {
+            WebFileChooserHelper.createCameraTempFile(cacheDir)
+        } catch (_: IOException) {
+            pendingFileChooser.cancel()
+            showSnackbar(getString(R.string.msg_file_chooser_camera_failed))
+            return
+        }
+
+        val contentUri = try {
+            FileProvider.getUriForFile(
+                this,
+                "${BuildConfig.APPLICATION_ID}.fileprovider",
+                tempFile
+            )
+        } catch (_: IllegalArgumentException) {
+            tempFile.delete()
+            pendingFileChooser.cancel()
+            showSnackbar(getString(R.string.msg_file_chooser_camera_failed))
+            return
+        }
+
+        pendingCameraFile = tempFile
+        pendingCameraUri = contentUri
+        try {
+            takePictureLauncher.launch(contentUri)
+        } catch (_: ActivityNotFoundException) {
+            cleanupPendingCameraFile()
+            pendingFileChooser.cancel()
+            showSnackbar(getString(R.string.msg_file_chooser_no_camera))
+        } catch (_: Exception) {
+            cleanupPendingCameraFile()
+            pendingFileChooser.cancel()
+            showSnackbar(getString(R.string.msg_file_chooser_camera_failed))
+        }
+    }
+
+    private fun cleanupPendingCameraFile() {
+        val file = pendingCameraFile
+        pendingCameraFile = null
+        pendingCameraUri = null
+        if (file != null && file.exists()) {
+            file.delete()
+        }
+    }
+
+    private fun showUploadCameraRationaleDialog() {
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.dialog_camera_rationale_title)
+            .setMessage(R.string.dialog_upload_camera_rationale_msg)
+            .setNegativeButton(R.string.dialog_action_cancel, null)
+            .setPositiveButton(R.string.dialog_camera_retry) { _, _ ->
+                cameraForUploadPermissionLauncher.launch(Manifest.permission.CAMERA)
+            }
+            .show()
+    }
+
+    private fun showUploadCameraPermanentlyDeniedDialog() {
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.dialog_camera_denied_title)
+            .setMessage(R.string.dialog_upload_camera_denied_msg)
+            .setNegativeButton(R.string.dialog_action_cancel, null)
+            .setPositiveButton(R.string.dialog_open_settings) { _, _ ->
+                openAppDetailsSettings()
+            }
+            .show()
+    }
+
+    private fun openAppDetailsSettings() {
+        val intent = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.fromParts("package", packageName, null)
+        )
+        try {
+            startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            showSnackbar(getString(R.string.msg_no_browser))
+        }
     }
 
     private fun requestNotificationPermissionIfNeeded() {

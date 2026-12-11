@@ -1,15 +1,20 @@
 import { execFile } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import {
   closeSync,
   existsSync,
   fstatSync,
+  mkdirSync,
   openSync,
   readdirSync,
   readFileSync,
   readSync,
   realpathSync,
+  renameSync,
   statSync,
+  unlinkSync,
   watch,
+  writeFileSync,
   type FSWatcher,
 } from 'node:fs';
 import http from 'node:http';
@@ -17,7 +22,12 @@ import { homedir } from 'node:os';
 import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { MOBILE_MESSAGE_TITLE, SECURITY } from '../../shared/protocol.js';
+import {
+  MOBILE_MESSAGE_TITLE,
+  mobileRouteHelpers,
+  SECURITY,
+  UPLOAD_IMAGE_FILENAME_RE,
+} from '../../shared/protocol.js';
 import type {
   ArtifactContent,
   ArtifactSummary,
@@ -39,6 +49,7 @@ import type {
   TranscriptSource,
   TranscriptTokenUsage,
   TranscriptToolCall,
+  UploadedImageInfo,
 } from '../../shared/types.js';
 import type {
   GetTranscriptOptions,
@@ -49,6 +60,7 @@ import type {
   SessionBackend,
   SubscribeTranscriptOptions,
   TranscriptSubscriptionListener,
+  UploadMediaOptions,
 } from './types.js';
 
 const execFileAsync = promisify(execFile);
@@ -75,6 +87,7 @@ export const DESKTOP_SYNC_CAPABILITIES: BackendCapabilities = {
   readGitDiff: true,
   toolApprovals: false,
   interactiveQuestions: false,
+  uploadImage: true,
 };
 
 export interface DesktopSyncOptions {
@@ -143,6 +156,51 @@ export function extractUploadedImages(raw: string): TranscriptImage[] {
     }
   }
   return images;
+}
+
+export function extractMobileAttachedImages(raw: string): TranscriptImage[] {
+  const images: TranscriptImage[] = [];
+  const seen = new Set<string>();
+  const blockRe = /<MOBILE_ATTACHED_IMAGES>([\s\S]*?)<\/MOBILE_ATTACHED_IMAGES>/g;
+  let blockMatch: RegExpExecArray | null;
+  while ((blockMatch = blockRe.exec(raw)) !== null) {
+    const block = blockMatch[1] ?? '';
+    for (const line of block.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('- ')) continue;
+      const candidate = trimmed.slice(2).trim();
+      const cleanPath = candidate.replace(/^`(.+)`$/, '$1').trim();
+      if (cleanPath && getMediaMimeType(cleanPath) && !seen.has(cleanPath)) {
+        seen.add(cleanPath);
+        images.push({
+          src: cleanPath,
+          alt: basename(cleanPath),
+        });
+      }
+    }
+  }
+  return images;
+}
+
+export function stripMobileAttachedImages(text: string): string {
+  if (!text.includes('<MOBILE_ATTACHED_IMAGES>')) return text;
+  return text
+    .replace(/(?:\r?\n)*<MOBILE_ATTACHED_IMAGES>[\s\S]*?<\/MOBILE_ATTACHED_IMAGES>(?:\r?\n)*/g, '\n')
+    .trim();
+}
+
+function mergeTranscriptImages(...lists: TranscriptImage[][]): TranscriptImage[] {
+  const merged: TranscriptImage[] = [];
+  const seen = new Set<string>();
+  for (const list of lists) {
+    for (const img of list) {
+      if (!seen.has(img.src)) {
+        seen.add(img.src);
+        merged.push(img);
+      }
+    }
+  }
+  return merged;
 }
 
 export function parseMobileSystemMessage(
@@ -305,21 +363,32 @@ export function parseTranscriptLine(rawLine: string): TranscriptEntry | null {
   if (type === 'USER_INPUT') {
     role = 'user';
     const unwrapped = unwrapUserRequest(rawContentStr);
-    content = unwrapped;
-    if (unwrapped !== rawContentStr) {
+    const cleaned = stripMobileAttachedImages(unwrapped);
+    content = cleaned;
+    if (cleaned !== rawContentStr) {
       rawContent = rawContentStr;
     }
-    const uploadedImages = extractUploadedImages(rawContentStr);
-    if (uploadedImages.length > 0) {
-      images = uploadedImages;
+    const mergedImages = mergeTranscriptImages(
+      extractUploadedImages(rawContentStr),
+      extractMobileAttachedImages(rawContentStr),
+    );
+    if (mergedImages.length > 0) {
+      images = mergedImages;
     }
   } else if (type === 'SYSTEM_MESSAGE') {
     const parsedSys = parseMobileSystemMessage(rawContentStr);
     if (parsedSys && parsedSys.isMobile) {
       role = 'user';
       viaMobile = true;
-      content = parsedSys.content;
+      content = stripMobileAttachedImages(parsedSys.content);
       rawContent = rawContentStr;
+      const mergedImages = mergeTranscriptImages(
+        extractUploadedImages(rawContentStr),
+        extractMobileAttachedImages(rawContentStr),
+      );
+      if (mergedImages.length > 0) {
+        images = mergedImages;
+      }
     } else {
       role = 'system';
       content = parsedSys ? parsedSys.content : rawContentStr;
@@ -431,6 +500,64 @@ export const MEDIA_IMAGE_MIME_BY_EXT: Record<string, string> = {
 export function getMediaMimeType(filePath: string): string | null {
   const ext = extname(filePath).toLowerCase();
   return MEDIA_IMAGE_MIME_BY_EXT[ext] ?? null;
+}
+
+export class UnsupportedMediaTypeError extends Error {
+  readonly code = 'UNSUPPORTED_MEDIA_TYPE' as const;
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'UnsupportedMediaTypeError';
+  }
+}
+
+export interface DetectedImageFormat {
+  ext: 'png' | 'jpg' | 'gif' | 'webp';
+  mimeType: 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp';
+}
+
+export function detectUploadedImageType(data: Buffer): DetectedImageFormat {
+  if (!Buffer.isBuffer(data) || data.length === 0) {
+    throw new UnsupportedMediaTypeError(
+      'Unsupported or empty image payload. Only PNG, JPEG, GIF, and WebP images are allowed.',
+    );
+  }
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    data.length >= 8 &&
+    data[0] === 0x89 &&
+    data[1] === 0x50 &&
+    data[2] === 0x4e &&
+    data[3] === 0x47 &&
+    data[4] === 0x0d &&
+    data[5] === 0x0a &&
+    data[6] === 0x1a &&
+    data[7] === 0x0a
+  ) {
+    return { ext: 'png', mimeType: 'image/png' };
+  }
+  // JPEG: FF D8 FF
+  if (data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) {
+    return { ext: 'jpg', mimeType: 'image/jpeg' };
+  }
+  // GIF: GIF87a or GIF89a
+  if (data.length >= 6) {
+    const header6 = data.subarray(0, 6).toString('ascii');
+    if (header6 === 'GIF87a' || header6 === 'GIF89a') {
+      return { ext: 'gif', mimeType: 'image/gif' };
+    }
+  }
+  // WebP: RIFF....WEBP
+  if (
+    data.length >= 12 &&
+    data.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    data.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return { ext: 'webp', mimeType: 'image/webp' };
+  }
+  throw new UnsupportedMediaTypeError(
+    'Unsupported image format. Only PNG, JPEG, GIF, and WebP images are allowed.',
+  );
 }
 
 function createCodedError(code: string, message: string): Error & { code: string } {
@@ -734,15 +861,33 @@ function enrichFromFullTranscript(entries: TranscriptEntry[], fullPath: string):
     if (!fullObj) continue;
     if (entry.truncatedFields?.includes('content') && typeof fullObj.content === 'string') {
       const rawText = fullObj.content;
-      const text = entry.type === 'USER_INPUT' ? unwrapUserRequest(rawText) : rawText;
+      let text = rawText;
+      if (entry.type === 'USER_INPUT') {
+        text = stripMobileAttachedImages(unwrapUserRequest(rawText));
+      } else if (entry.type === 'SYSTEM_MESSAGE') {
+        const parsedSys = parseMobileSystemMessage(rawText);
+        if (parsedSys && parsedSys.isMobile) {
+          entry.role = 'user';
+          entry.viaMobile = true;
+          entry.rawContent = rawText;
+          text = stripMobileAttachedImages(parsedSys.content);
+        } else if (entry.viaMobile) {
+          text = stripMobileAttachedImages(parsedSys ? parsedSys.content : rawText);
+        } else if (parsedSys) {
+          text = parsedSys.content;
+        }
+      }
       entry.content =
         text.length > MAX_FULL_FIELD_BYTES
           ? `${text.slice(0, MAX_FULL_FIELD_BYTES)}\n... [truncated at ${MAX_FULL_FIELD_BYTES} bytes]`
           : text;
-      if (entry.type === 'USER_INPUT') {
-        const uploadedImages = extractUploadedImages(rawText);
-        if (uploadedImages.length > 0) {
-          entry.images = uploadedImages;
+      if (entry.type === 'USER_INPUT' || (entry.type === 'SYSTEM_MESSAGE' && entry.viaMobile)) {
+        const mergedImages = mergeTranscriptImages(
+          extractUploadedImages(rawText),
+          extractMobileAttachedImages(rawText),
+        );
+        if (mergedImages.length > 0) {
+          entry.images = mergedImages;
         }
       }
     }
@@ -1234,13 +1379,16 @@ export function createDesktopSyncBackend(options: DesktopSyncOptions = {}): Sess
     request: CreateConversationRequest,
   ): Promise<ConversationSummary> {
     const promptText = String(request.prompt ?? '').trim();
-    if (!promptText) {
-      throw new Error('Prompt cannot be empty');
+    const deferInitialPrompt = request.deferInitialPrompt === true;
+    if (!promptText && !deferInitialPrompt) {
+      throw createCodedError('INVALID_ARGUMENT', 'Prompt cannot be empty');
     }
     const body: Record<string, unknown> = {
       model: request.model?.trim() || 'flash',
-      prompt: [{ text: promptText }],
     };
+    if (promptText) {
+      body.prompt = [{ text: promptText }];
+    }
     if (request.projectId && request.projectId !== 'outside-of-project') {
       body.projectId = request.projectId;
     }
@@ -1271,8 +1419,85 @@ export function createDesktopSyncBackend(options: DesktopSyncOptions = {}): Sess
   ): Promise<SendMessageResponse> {
     const safeId = assertSafeId(conversationId, 'conversationId');
     const trimmedContent = String(content ?? '').trim();
-    if (!trimmedContent) {
-      throw new Error('Message content cannot be empty');
+
+    const resolvedAttachmentPaths: string[] = [];
+    if (opts.attachments !== undefined) {
+      if (!Array.isArray(opts.attachments)) {
+        throw createCodedError('INVALID_ARGUMENT', 'attachments must be an array');
+      }
+      if (opts.attachments.length > SECURITY.MAX_ATTACHMENTS_PER_MESSAGE) {
+        throw createCodedError(
+          'INVALID_ARGUMENT',
+          `At most ${SECURITY.MAX_ATTACHMENTS_PER_MESSAGE} attachments are allowed per message`,
+        );
+      }
+      if (opts.attachments.length > 0) {
+        const uploadDir = join(getBrainDir(safeId), '.user_uploaded');
+        if (!existsSync(uploadDir)) {
+          throw createCodedError('INVALID_ARGUMENT', 'Attachment file not found');
+        }
+        const realUploadDir = realpathSync(uploadDir);
+        const seenPaths = new Set<string>();
+        for (const rawName of opts.attachments) {
+          if (typeof rawName !== 'string' || !UPLOAD_IMAGE_FILENAME_RE.test(rawName)) {
+            throw createCodedError(
+              'INVALID_ARGUMENT',
+              `Invalid attachment file name: "${String(rawName)}"`,
+            );
+          }
+          const candidate = resolve(realUploadDir, rawName);
+          if (!isStrictlyInside(candidate, realUploadDir)) {
+            throw createCodedError('INVALID_ARGUMENT', `Invalid attachment path: "${rawName}"`);
+          }
+          if (!existsSync(candidate)) {
+            throw createCodedError('INVALID_ARGUMENT', `Attachment file not found: "${rawName}"`);
+          }
+          const realTarget = realpathSync(candidate);
+          if (!isStrictlyInside(realTarget, realUploadDir)) {
+            throw createCodedError(
+              'INVALID_ARGUMENT',
+              `Attachment escapes upload directory: "${rawName}"`,
+            );
+          }
+          const st = statSync(realTarget);
+          if (!st.isFile()) {
+            throw createCodedError(
+              'INVALID_ARGUMENT',
+              `Attachment is not a regular file: "${rawName}"`,
+            );
+          }
+          if (!seenPaths.has(realTarget)) {
+            seenPaths.add(realTarget);
+            resolvedAttachmentPaths.push(realTarget);
+          }
+        }
+      }
+    }
+
+    if (!trimmedContent && resolvedAttachmentPaths.length === 0) {
+      throw createCodedError('INVALID_ARGUMENT', 'Message content cannot be empty');
+    }
+
+    let deliveredContent = trimmedContent;
+    if (resolvedAttachmentPaths.length > 0) {
+      const listLines = resolvedAttachmentPaths.map((p) => `- ${p}`).join('\n');
+      if (trimmedContent.length > 0) {
+        deliveredContent = [
+          trimmedContent,
+          '',
+          '<MOBILE_ATTACHED_IMAGES>',
+          `The user attached ${resolvedAttachmentPaths.length} image(s) from Mobile Connect. Use \`read_file\` on each absolute path below to inspect them:`,
+          listLines,
+          '</MOBILE_ATTACHED_IMAGES>',
+        ].join('\n');
+      } else {
+        deliveredContent = [
+          '<MOBILE_ATTACHED_IMAGES>',
+          `The user sent ${resolvedAttachmentPaths.length} image(s) from Mobile Connect without extra text. Use \`read_file\` on each absolute path below to inspect them:`,
+          listLines,
+          '</MOBILE_ATTACHED_IMAGES>',
+        ].join('\n');
+      }
     }
 
     const title = opts.title?.trim() || MOBILE_MESSAGE_TITLE;
@@ -1283,7 +1508,7 @@ export function createDesktopSyncBackend(options: DesktopSyncOptions = {}): Sess
       '--title',
       title,
       safeId,
-      trimmedContent,
+      deliveredContent,
     ];
 
     const env = stripProxyEnv(process.env);
@@ -1611,6 +1836,61 @@ export function createDesktopSyncBackend(options: DesktopSyncOptions = {}): Sess
     throw createCodedError('NOT_FOUND', 'Media file not found');
   }
 
+  async function uploadMedia(
+    conversationId: string,
+    data: Buffer,
+    options?: UploadMediaOptions,
+  ): Promise<UploadedImageInfo> {
+    const safeId = assertSafeId(conversationId, 'conversationId');
+    if (data.length > SECURITY.MAX_UPLOAD_IMAGE_BYTES) {
+      throw createCodedError(
+        'PAYLOAD_TOO_LARGE',
+        `Uploaded image exceeds maximum size of ${SECURITY.MAX_UPLOAD_IMAGE_BYTES} bytes`,
+      );
+    }
+
+    const declaredType = options?.contentType?.split(';')[0]?.trim().toLowerCase();
+    if (declaredType === 'image/svg+xml') {
+      throw new UnsupportedMediaTypeError('SVG image uploads are not allowed.');
+    }
+
+    const detected = detectUploadedImageType(data);
+
+    const conv = await getConversation(safeId);
+    if (!conv) {
+      throw createCodedError('NOT_FOUND', `Conversation not found: ${safeId}`);
+    }
+
+    const brainDir = getBrainDir(safeId);
+    const uploadDir = join(brainDir, '.user_uploaded');
+    mkdirSync(uploadDir, { recursive: true, mode: 0o700 });
+
+    const fileName = `mobile_${Date.now()}_${randomBytes(6).toString('hex')}.${detected.ext}`;
+    const targetPath = join(uploadDir, fileName);
+    const tmpPath = join(uploadDir, `.tmp.${randomBytes(8).toString('hex')}`);
+
+    try {
+      writeFileSync(tmpPath, data, { mode: 0o600 });
+      renameSync(tmpPath, targetPath);
+    } catch (err) {
+      try {
+        if (existsSync(tmpPath)) {
+          unlinkSync(tmpPath);
+        }
+      } catch {
+        // Ignore cleanup failure
+      }
+      throw err;
+    }
+
+    return {
+      fileName,
+      mimeType: detected.mimeType,
+      sizeBytes: data.length,
+      mediaUrl: mobileRouteHelpers.conversationMedia(safeId, fileName),
+    };
+  }
+
   async function readSingleGitFolderDiff(folderPath: string): Promise<GitFolderDiff> {
     const gitOpts = {
       cwd: folderPath,
@@ -1743,6 +2023,7 @@ export function createDesktopSyncBackend(options: DesktopSyncOptions = {}): Sess
     listArtifacts,
     readArtifact,
     readMedia,
+    uploadMedia,
     getGitDiff,
     dispose,
   };

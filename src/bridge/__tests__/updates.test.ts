@@ -143,6 +143,7 @@ function createStubBackend(): SessionBackend {
       readGitDiff: false,
       toolApprovals: false,
       interactiveQuestions: false,
+      uploadImage: false,
     },
     async listProjects() {
       return [];

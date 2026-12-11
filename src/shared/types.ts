@@ -23,6 +23,7 @@ export interface BackendCapabilities {
   readGitDiff: boolean;
   toolApprovals: boolean;
   interactiveQuestions: boolean;
+  uploadImage: boolean;
 }
 
 export type BridgeState = 'stopped' | 'starting' | 'running' | 'stopping' | 'error';
@@ -359,15 +360,26 @@ export interface MobileSettingsResponse {
   defaultProjectMode: DefaultProjectMode;
 }
 
+export interface UploadedImageInfo {
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  mediaUrl: string;
+}
+
 export interface CreateConversationRequest {
   projectId?: string;
   title?: string;
   model?: string;
   prompt: string;
+  /** When true, `prompt` may be empty so mobile can upload images first and send via `sendMessage`. */
+  deferInitialPrompt?: boolean;
 }
 
 export interface SendMessageRequest {
   content: string;
+  /** Server-issued file names uploaded via `POST /api/conversations/:id/uploads` (max 4). */
+  attachments?: string[];
 }
 
 export interface SendMessageResponse {

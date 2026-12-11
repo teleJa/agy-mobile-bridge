@@ -1,14 +1,35 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import {
+  useEffect,
+  useRef,
+  useState,
+  type ClipboardEvent,
+  type KeyboardEvent,
+} from 'react';
 import type {
   BackendCapabilities,
   ConversationSummary,
+  TranscriptImage,
 } from '../../shared/types.js';
-import { createConversation, getFriendlyErrorMessage } from '../api.js';
+import {
+  createConversation,
+  getFriendlyErrorMessage,
+  sendMessage,
+  uploadConversationImage,
+} from '../api.js';
 import {
   getHostDisplayLabel,
   getModelShortLabel,
 } from '../utils.js';
+import {
+  createPendingImageItems,
+  extractClipboardImageFiles,
+  prepareImageForUpload,
+  revokePendingImages,
+  validateAndFilterImageFiles,
+  type PendingImageItem,
+} from '../utils/image-upload.js';
 import type { WsConnectionStatus } from '../ws.js';
+import { AttachImageButton, ComposerAttachments } from './ComposerAttachments.js';
 import {
   IconAlert,
   IconArrowUp,
@@ -82,7 +103,7 @@ export interface NewChatViewProps {
   onReconnectWs: () => void;
   onCreatedConversation: (
     conversation: ConversationSummary,
-    meta: { prompt: string; model: string },
+    meta: { prompt: string; model: string; images?: TranscriptImage[] },
   ) => void;
   onNotify: (message: string) => void;
 }
@@ -116,9 +137,21 @@ export function NewChatView({
   onNotify,
 }: NewChatViewProps) {
   const [prompt, setPrompt] = useState('');
+  const [pendingImages, setPendingImages] = useState<PendingImageItem[]>([]);
   const [submitting, setSubmitting] = useState(false);
+  const [submitStatus, setSubmitStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const pendingImagesRef = useRef<PendingImageItem[]>([]);
+  const mountedRef = useRef(true);
+  const submitAbortRef = useRef<AbortController | null>(null);
+  const pendingConvRef = useRef<{
+    conv: ConversationSummary;
+    projectId: string;
+    model: string;
+  } | null>(null);
+
+  pendingImagesRef.current = pendingImages;
 
   const shortModel = getModelShortLabel(selectedModel);
   const isDefaultModel = selectedModel === defaultModel;
@@ -126,7 +159,45 @@ export function NewChatView({
   const wsTone = getWsTone(wsStatus);
   const wsLabel = getWsLabel(wsStatus);
   const canCreate = !readOnly && capabilities.createConversation;
-  const canSend = canCreate && !submitting && prompt.trim().length > 0;
+  const canUploadImage =
+    canCreate && capabilities.uploadImage && capabilities.sendMessage;
+  const canSend =
+    canCreate &&
+    !submitting &&
+    (prompt.trim().length > 0 || pendingImages.length > 0);
+
+  // Abort in-flight upload and revoke all object URLs on unmount
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      submitAbortRef.current?.abort();
+      submitAbortRef.current = null;
+      revokePendingImages(pendingImagesRef.current);
+    };
+  }, []);
+
+  // Reset deferred pending conversation & cached upload names if target project or model changes
+  useEffect(() => {
+    const cached = pendingConvRef.current;
+    if (
+      cached &&
+      (cached.projectId !== selectedProjectId || cached.model !== selectedModel)
+    ) {
+      pendingConvRef.current = null;
+      setPendingImages((prev) =>
+        prev.some((item) => item.uploadedFileName || item.status !== 'ready')
+          ? prev.map((item) => ({
+              ...item,
+              uploadedFileName: undefined,
+              uploadedMediaUrl: undefined,
+              status: 'ready',
+              error: undefined,
+            }))
+          : prev,
+      );
+    }
+  }, [selectedProjectId, selectedModel]);
 
   useEffect(() => {
     const ta = textareaRef.current;
@@ -134,6 +205,47 @@ export function NewChatView({
     ta.style.height = 'auto';
     ta.style.height = `${Math.min(ta.scrollHeight, 120)}px`;
   }, [prompt]);
+
+  const handleAddImageFiles = (files: FileList | File[]) => {
+    if (!canUploadImage || submitting) return;
+    const { accepted, warnings } = validateAndFilterImageFiles(
+      files,
+      pendingImagesRef.current.length,
+    );
+    if (accepted.length > 0) {
+      const nextItems = createPendingImageItems(accepted);
+      setPendingImages((prev) => [...prev, ...nextItems]);
+    }
+    if (warnings.length > 0) {
+      setError(warnings[0]);
+    } else if (accepted.length > 0) {
+      setError(null);
+    }
+  };
+
+  const handleRemoveImage = (id: string) => {
+    if (submitting) return;
+    const current = pendingImagesRef.current;
+    const target = current.find((item) => item.id === id);
+    if (target) {
+      revokePendingImages([target]);
+    }
+    const next = current.filter((item) => item.id !== id);
+    if (next.length === 0) {
+      pendingConvRef.current = null;
+    }
+    setPendingImages(next);
+    setError(null);
+  };
+
+  const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    if (!canUploadImage || submitting) return;
+    const files = extractClipboardImageFiles(e.clipboardData);
+    if (files.length > 0) {
+      e.preventDefault();
+      handleAddImageFiles(files);
+    }
+  };
 
   const handleStarterClick = (item: StarterItem) => {
     if (readOnly) {
@@ -157,22 +269,145 @@ export function NewChatView({
 
   const handleSubmit = async () => {
     const trimmed = prompt.trim();
-    if (!trimmed || submitting || !canCreate) return;
+    const currentImages = pendingImagesRef.current;
+    if ((!trimmed && currentImages.length === 0) || submitting || !canCreate) {
+      return;
+    }
+
+    submitAbortRef.current?.abort();
+    const abortController = new AbortController();
+    submitAbortRef.current = abortController;
 
     setSubmitting(true);
     setError(null);
+
     try {
-      const conv = await createConversation({
-        projectId: selectedProjectId || undefined,
-        model: capabilities.selectModelOnCreate ? selectedModel : undefined,
-        prompt: trimmed,
-      });
+      // Pure-text fast path: keep existing single-call createConversation unchanged
+      if (currentImages.length === 0) {
+        setSubmitStatus('正在创建对话…');
+        const conv = await createConversation({
+          projectId: selectedProjectId || undefined,
+          model: capabilities.selectModelOnCreate ? selectedModel : undefined,
+          prompt: trimmed,
+        });
+        if (!mountedRef.current) return;
+        setPrompt('');
+        onCreatedConversation(conv, { prompt: trimmed, model: selectedModel });
+        return;
+      }
+
+      // Image-attached path: defer initial prompt -> upload images -> sendMessage
+      let conv: ConversationSummary;
+      if (
+        pendingConvRef.current &&
+        pendingConvRef.current.projectId === selectedProjectId &&
+        pendingConvRef.current.model === selectedModel
+      ) {
+        conv = pendingConvRef.current.conv;
+      } else {
+        setSubmitStatus('正在创建对话…');
+        conv = await createConversation({
+          projectId: selectedProjectId || undefined,
+          model: capabilities.selectModelOnCreate ? selectedModel : undefined,
+          prompt: '',
+          deferInitialPrompt: true,
+        });
+        if (!mountedRef.current) return;
+        pendingConvRef.current = {
+          conv,
+          projectId: selectedProjectId,
+          model: selectedModel,
+        };
+      }
+
+      const totalImages = currentImages.length;
+      const attachments: string[] = [];
+      const uploadedImages: TranscriptImage[] = [];
+
+      for (let i = 0; i < currentImages.length; i += 1) {
+        const item = currentImages[i];
+        if (item.uploadedFileName) {
+          attachments.push(item.uploadedFileName);
+          uploadedImages.push({
+            src: item.uploadedMediaUrl || item.uploadedFileName,
+            alt: item.name,
+          });
+          continue;
+        }
+
+        if (!mountedRef.current) return;
+        setSubmitStatus(`上传图片 ${i + 1}/${totalImages}…`);
+        setPendingImages((prev) =>
+          prev.map((it) =>
+            it.id === item.id ? { ...it, status: 'uploading', error: undefined } : it,
+          ),
+        );
+
+        try {
+          const prepared = await prepareImageForUpload(item.file);
+          if (!mountedRef.current) return;
+          const uploaded = await uploadConversationImage(conv.id, prepared.blob, {
+            mimeType: prepared.mimeType,
+            fileName: prepared.fileName,
+            signal: abortController.signal,
+          });
+          if (!mountedRef.current) return;
+          attachments.push(uploaded.fileName);
+          uploadedImages.push({
+            src: uploaded.mediaUrl,
+            alt: item.name,
+          });
+          setPendingImages((prev) =>
+            prev.map((it) =>
+              it.id === item.id
+                ? {
+                    ...it,
+                    status: 'uploaded',
+                    uploadedFileName: uploaded.fileName,
+                    uploadedMediaUrl: uploaded.mediaUrl,
+                    error: undefined,
+                  }
+                : it,
+            ),
+          );
+        } catch (uploadErr) {
+          if (!mountedRef.current) return;
+          const friendly = getFriendlyErrorMessage(uploadErr);
+          setPendingImages((prev) =>
+            prev.map((it) =>
+              it.id === item.id ? { ...it, status: 'error', error: friendly } : it,
+            ),
+          );
+          throw uploadErr;
+        }
+      }
+
+      if (!mountedRef.current) return;
+      setSubmitStatus('发送中…');
+      await sendMessage(conv.id, trimmed, { attachments });
+      if (!mountedRef.current) return;
+
+      revokePendingImages(pendingImagesRef.current);
+      setPendingImages([]);
+      pendingConvRef.current = null;
       setPrompt('');
-      onCreatedConversation(conv, { prompt: trimmed, model: selectedModel });
+      onCreatedConversation(conv, {
+        prompt: trimmed,
+        model: selectedModel,
+        images: uploadedImages,
+      });
     } catch (err) {
-      setError(getFriendlyErrorMessage(err));
+      if (mountedRef.current) {
+        setError(getFriendlyErrorMessage(err));
+      }
     } finally {
-      setSubmitting(false);
+      if (submitAbortRef.current === abortController) {
+        submitAbortRef.current = null;
+      }
+      if (mountedRef.current) {
+        setSubmitting(false);
+        setSubmitStatus(null);
+      }
     }
   };
 
@@ -201,6 +436,7 @@ export function NewChatView({
             type="button"
             className={`top-model-pill ${isDefaultModel ? '' : 'is-overridden'}`}
             onClick={onOpenModelPicker}
+            disabled={submitting}
             aria-label={`选择对话模型，当前为 ${shortModel}${isDefaultModel ? '（默认）' : ''}`}
           >
             <IconSparkles size={14} className="top-sparkle" />
@@ -314,14 +550,25 @@ export function NewChatView({
             </div>
           ) : (
             <div className="composer-card">
+              <ComposerAttachments
+                items={pendingImages}
+                disabled={submitting}
+                statusText={submitStatus}
+                onRemove={handleRemoveImage}
+              />
               <textarea
                 ref={textareaRef}
                 className="composer-textarea"
                 rows={2}
-                placeholder="发消息给桌面 Antigravity..."
+                placeholder={
+                  pendingImages.length > 0
+                    ? '补充图片说明，或直接发送…'
+                    : '发消息给桌面 Antigravity...'
+                }
                 value={prompt}
                 onChange={(e) => setPrompt(e.target.value)}
                 onKeyDown={handleKeyDown}
+                onPaste={handlePaste}
                 disabled={submitting}
                 aria-label="输入新对话指令"
               />
@@ -363,19 +610,28 @@ export function NewChatView({
                   )}
                 </div>
 
-                <button
-                  type="button"
-                  className={`send-circle-btn ${canSend ? 'ready' : ''}`}
-                  onClick={() => void handleSubmit()}
-                  disabled={!canSend}
-                  aria-label={submitting ? '正在创建对话' : '发送并开始新对话'}
-                >
-                  {submitting ? (
-                    <span className="btn-spinner" aria-hidden="true" />
-                  ) : (
-                    <IconArrowUp size={18} strokeWidth={2.5} />
+                <div className="composer-actions">
+                  {canUploadImage && (
+                    <AttachImageButton
+                      count={pendingImages.length}
+                      disabled={submitting}
+                      onFilesSelected={handleAddImageFiles}
+                    />
                   )}
-                </button>
+                  <button
+                    type="button"
+                    className={`send-circle-btn ${canSend ? 'ready' : ''}`}
+                    onClick={() => void handleSubmit()}
+                    disabled={!canSend}
+                    aria-label={submitStatus || (submitting ? '正在创建对话' : '发送并开始新对话')}
+                  >
+                    {submitting ? (
+                      <span className="btn-spinner" aria-hidden="true" />
+                    ) : (
+                      <IconArrowUp size={18} strokeWidth={2.5} />
+                    )}
+                  </button>
+                </div>
               </div>
             </div>
           )}

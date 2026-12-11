@@ -144,6 +144,17 @@
     <string name="dialog_camera_denied_msg">您已拒绝相机权限且不再提示。请前往系统设置开启相机权限，或使用「手动输入配对链接」。</string>
     <string name="dialog_open_settings">前往设置</string>
 
+    <!-- WebView File Chooser & Image Upload -->
+    <string name="file_chooser_title">上传图片</string>
+    <string name="file_chooser_option_gallery">从相册选择图片</string>
+    <string name="file_chooser_option_camera">拍照上传</string>
+    <string name="dialog_upload_camera_rationale_msg">需要相机权限以拍摄照片并上传至当前桌面工作台。</string>
+    <string name="dialog_upload_camera_denied_msg">您已拒绝相机权限且不再提示。请前往系统设置开启相机权限，或选择「从相册选择图片」。</string>
+    <string name="msg_upload_camera_granted_retry">相机权限已开启，请再次点击拍照上传</string>
+    <string name="msg_file_chooser_no_picker">未找到可用的系统相册或文件选择器</string>
+    <string name="msg_file_chooser_no_camera">未找到可用的系统相机应用</string>
+    <string name="msg_file_chooser_camera_failed">无法准备拍照临时文件，请重试</string>
+
     <!-- Snackbars / Toasts -->
     <string name="msg_copied">已复制到剪贴板</string>
     <string name="msg_no_browser">未找到可用的系统浏览器，请复制链接手动打开</string>

@@ -19,6 +19,7 @@ import type {
   SendMessageResponse,
   TranscriptEntry,
   TranscriptPageResponse,
+  UploadedImageInfo,
 } from '../../shared/types.js';
 
 export type { BackendCapabilities };
@@ -61,6 +62,12 @@ export type TranscriptSubscriptionListener = (event: TranscriptUpdateEvent) => v
 export interface SendMessageOptions {
   title?: string;
   projectId?: string;
+  attachments?: string[];
+}
+
+export interface UploadMediaOptions {
+  contentType?: string;
+  originalName?: string;
 }
 
 export interface MediaFileResult {
@@ -109,6 +116,12 @@ export interface SessionBackend {
   readArtifact(conversationId: string, relativePath: string): Promise<ArtifactContent>;
 
   readMedia(conversationId: string, src: string): Promise<MediaFileResult>;
+
+  uploadMedia?(
+    conversationId: string,
+    data: Buffer,
+    options?: UploadMediaOptions,
+  ): Promise<UploadedImageInfo>;
 
   getGitDiff(projectId: string): Promise<GitStatusDiff>;
 

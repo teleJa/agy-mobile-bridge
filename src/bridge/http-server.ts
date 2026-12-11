@@ -23,6 +23,7 @@ import {
   MOBILE_MESSAGE_TITLE,
   MOBILE_ROUTES,
   SECURITY,
+  UPLOAD_IMAGE_FILENAME_RE,
   WS_CLOSE_CODES,
   WS_HEARTBEAT_INTERVAL_MS,
   WS_MAX_CONNECTIONS,
@@ -244,6 +245,75 @@ function sendJson<T>(
   res.end(payload);
 }
 
+const EARLY_REJECT_LINGER_MS = 250;
+
+/**
+ * Sends a 413 JSON response cleanly while the client may still be transmitting
+ * request body bytes, using nginx-style bounded lingering close:
+ * - Resumes `req` to discard in-flight kernel-buffered bytes without buffering RAM
+ * - Flushes the full HTTP 413 status + exact `Content-Length` + `Connection: close`
+ *   immediately via `res.write(payload)` so clients (`fetch`, browsers, proxies)
+ *   receive the complete JSON error body instead of a TCP RST (`ECONNRESET`/`EPIPE`)
+ * - Finalizes and destroys the socket as soon as the client closes or after a short
+ *   bounded linger timeout.
+ */
+function sendEarlyRejectLinger<T>(
+  req: IncomingMessage,
+  res: ServerResponse,
+  status: number,
+  body: MobileApiResponse<T>,
+  transport: TransportInfo | null,
+): void {
+  const payload = JSON.stringify(body);
+  const sock = req.socket;
+  let closed = false;
+
+  const finalize = (): void => {
+    if (closed) return;
+    closed = true;
+    clearTimeout(timer);
+    req.off('end', finalize);
+    req.off('error', finalize);
+    sock?.off('end', finalize);
+    sock?.off('close', finalize);
+    sock?.off('error', finalize);
+    try {
+      if (!res.writableEnded && !res.destroyed) {
+        res.end();
+      }
+    } catch {
+      // Ignore write-after-close races during teardown
+    }
+    if (sock && !sock.destroyed) {
+      sock.destroy();
+    }
+  };
+
+  const timer = setTimeout(finalize, EARLY_REJECT_LINGER_MS);
+  timer.unref?.();
+
+  req.once('end', finalize);
+  req.once('error', finalize);
+  sock?.once('end', finalize);
+  sock?.once('close', finalize);
+  sock?.once('error', finalize);
+
+  // Discard remaining incoming body bytes without buffering in JS memory.
+  req.resume();
+
+  try {
+    res.writeHead(status, {
+      ...buildSecurityHeaders(transport, true),
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Length': String(Buffer.byteLength(payload)),
+      Connection: 'close',
+    });
+    res.write(payload);
+  } catch {
+    finalize();
+  }
+}
+
 function rejectUpgrade(socket: Duplex, status: number, reason: string): void {
   try {
     socket.write(
@@ -264,13 +334,21 @@ async function readJsonBody(
     const chunks: Buffer[] = [];
     let settled = false;
 
+    const cleanup = (): void => {
+      req.off('data', onData);
+      req.off('end', onEnd);
+      req.off('error', onError);
+    };
+
     const finishErr = (err: Error): void => {
       if (settled) return;
       settled = true;
+      chunks.length = 0;
+      cleanup();
       rejectBody(err);
     };
 
-    req.on('data', (chunk: Buffer) => {
+    const onData = (chunk: Buffer): void => {
       if (settled) return;
       total += chunk.length;
       if (total > maxBytes) {
@@ -285,17 +363,21 @@ async function readJsonBody(
         return;
       }
       chunks.push(chunk);
-    });
+    };
 
-    req.on('end', () => {
+    const onEnd = (): void => {
       if (settled) return;
       settled = true;
+      cleanup();
       if (total === 0) {
+        chunks.length = 0;
         resolveBody({});
         return;
       }
       try {
-        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown;
+        const raw = Buffer.concat(chunks, total).toString('utf8');
+        chunks.length = 0;
+        const parsed = JSON.parse(raw) as unknown;
         if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
           rejectBody(
             new HttpRequestError(400, 'INVALID_JSON', 'Request body must be a JSON object.'),
@@ -304,16 +386,119 @@ async function readJsonBody(
         }
         resolveBody(parsed as Record<string, unknown>);
       } catch {
+        chunks.length = 0;
         rejectBody(
           new HttpRequestError(400, 'INVALID_JSON', 'Malformed JSON request body.'),
         );
       }
-    });
+    };
 
-    req.on('error', (err) => {
+    const onError = (err: Error): void => {
       finishErr(err);
-    });
+    };
+
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
   });
+}
+
+async function readBinaryBody(
+  req: IncomingMessage,
+  maxBytes: number,
+): Promise<Buffer> {
+  const contentLengthHeader = getSingleHeader(req, 'content-length');
+  if (contentLengthHeader !== undefined) {
+    const declared = Number(contentLengthHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      req.pause();
+      throw new HttpRequestError(
+        413,
+        'PAYLOAD_TOO_LARGE',
+        `Upload body exceeds limit of ${maxBytes} bytes.`,
+      );
+    }
+  }
+
+  return new Promise((resolveBody, rejectBody) => {
+    let total = 0;
+    const chunks: Buffer[] = [];
+    let settled = false;
+
+    const cleanup = (): void => {
+      req.off('data', onData);
+      req.off('end', onEnd);
+      req.off('error', onError);
+    };
+
+    const finishErr = (err: Error): void => {
+      if (settled) return;
+      settled = true;
+      chunks.length = 0;
+      cleanup();
+      rejectBody(err);
+    };
+
+    const onData = (chunk: Buffer): void => {
+      if (settled) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        req.pause();
+        finishErr(
+          new HttpRequestError(
+            413,
+            'PAYLOAD_TOO_LARGE',
+            `Upload body exceeds limit of ${maxBytes} bytes.`,
+          ),
+        );
+        return;
+      }
+      chunks.push(chunk);
+    };
+
+    const onEnd = (): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (total === 0) {
+        chunks.length = 0;
+        rejectBody(
+          new HttpRequestError(400, 'INVALID_ARGUMENT', 'Upload body cannot be empty.'),
+        );
+        return;
+      }
+      const combined = Buffer.concat(chunks, total);
+      chunks.length = 0;
+      resolveBody(combined);
+    };
+
+    const onError = (err: Error): void => {
+      finishErr(err);
+    };
+
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
+  });
+}
+
+function sanitizeHeaderFileName(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  let cleaned = raw.trim();
+  try {
+    if (cleaned.includes('%')) {
+      cleaned = decodeURIComponent(cleaned);
+    }
+  } catch {
+    // Keep original trimmed value if percent-decoding fails
+  }
+  cleaned = cleaned
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u001f\u007f/\\]+/g, '_')
+    .replace(/^\.+/, '')
+    .trim()
+    .slice(0, 128);
+  return cleaned.length > 0 ? cleaned : undefined;
 }
 
 function safeDecodeSegment(raw: string): string {
@@ -347,15 +532,38 @@ export function mapBackendError(err: unknown): HttpRequestError {
     return err;
   }
   const message = err instanceof Error ? err.message : String(err);
+  const name = err instanceof Error ? err.name : '';
   const code =
     typeof err === 'object' && err !== null && 'code' in err
       ? String((err as { code?: unknown }).code ?? '')
       : '';
   const lower = message.toLowerCase();
 
+  // Explicit structured error codes take precedence over message heuristics.
+  if (code === 'UNSUPPORTED_MEDIA_TYPE' || name === 'UnsupportedMediaTypeError') {
+    return new HttpRequestError(415, 'UNSUPPORTED_MEDIA_TYPE', message);
+  }
+  if (code === 'PAYLOAD_TOO_LARGE') {
+    return new HttpRequestError(413, 'PAYLOAD_TOO_LARGE', message);
+  }
+  if (code === 'READ_ONLY') {
+    return new HttpRequestError(403, 'READ_ONLY', message);
+  }
+  if (code === 'FORBIDDEN' || code === 'EACCES') {
+    return new HttpRequestError(403, 'FORBIDDEN', message);
+  }
+  if (code === 'ENOENT' || code === 'NOT_FOUND') {
+    return new HttpRequestError(404, 'NOT_FOUND', message);
+  }
+  if (code === 'INVALID_ARGUMENT') {
+    return new HttpRequestError(400, 'INVALID_ARGUMENT', message);
+  }
+  if (code === 'INVALID_REQUEST') {
+    return new HttpRequestError(400, 'INVALID_REQUEST', message);
+  }
+
+  // Fallback message heuristics for legacy uncoded backend errors.
   if (
-    code === 'FORBIDDEN' ||
-    code === 'EACCES' ||
     lower.includes('path traversal') ||
     lower.includes('escapes') ||
     lower.includes('disallowed path') ||
@@ -366,19 +574,13 @@ export function mapBackendError(err: unknown): HttpRequestError {
   ) {
     return new HttpRequestError(403, 'FORBIDDEN', message);
   }
-  if (code === 'ENOENT' || code === 'NOT_FOUND' || lower.includes('not found')) {
+  if (lower.includes('not found')) {
     return new HttpRequestError(404, 'NOT_FOUND', message);
   }
-  if (code === 'PAYLOAD_TOO_LARGE' || lower.includes('too large') || lower.includes('exceeds')) {
+  if (lower.includes('too large') || lower.includes('exceeds')) {
     return new HttpRequestError(413, 'PAYLOAD_TOO_LARGE', message);
   }
-  if (code === 'READ_ONLY') {
-    return new HttpRequestError(403, 'READ_ONLY', message);
-  }
-  if (code === 'INVALID_REQUEST') {
-    return new HttpRequestError(400, 'INVALID_REQUEST', message);
-  }
-  if (code === 'INVALID_ARGUMENT' || lower.includes('invalid')) {
+  if (lower.includes('invalid')) {
     return new HttpRequestError(400, 'BAD_REQUEST', message);
   }
   return new HttpRequestError(500, 'INTERNAL_ERROR', message || 'Internal server error');
@@ -430,12 +632,23 @@ export class MobileHttpServer {
       void this.handleHttpRequest(req, res).catch((err) => {
         const mapped = mapBackendError(err);
         if (!res.headersSent) {
-          sendJson(
-            res,
-            mapped.status,
-            { ok: false, error: mapped.message, code: mapped.code },
-            this.getTransport(),
-          );
+          if (mapped.status === 413 && !req.complete) {
+            sendEarlyRejectLinger(
+              req,
+              res,
+              mapped.status,
+              { ok: false, error: mapped.message, code: mapped.code },
+              this.getTransport(),
+            );
+          } else {
+            sendJson(
+              res,
+              mapped.status,
+              { ok: false, error: mapped.message, code: mapped.code },
+              this.getTransport(),
+              mapped.status === 413 ? { Connection: 'close' } : {},
+            );
+          }
         } else {
           res.end();
         }
@@ -1426,8 +1639,9 @@ export class MobileHttpServer {
         req,
         SECURITY.MAX_HTTP_BODY_BYTES,
       )) as Partial<CreateConversationRequest>;
+      const deferInitialPrompt = body.deferInitialPrompt === true;
       const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
-      if (!prompt) {
+      if (!prompt && !deferInitialPrompt) {
         sendJson(
           res,
           400,
@@ -1476,6 +1690,7 @@ export class MobileHttpServer {
         projectId: typeof body.projectId === 'string' ? body.projectId : undefined,
         title: typeof body.title === 'string' ? body.title : undefined,
         model: resolvedModel,
+        deferInitialPrompt,
       });
       this.auth.audit.log('conversation_created', {
         deviceId: session.device.deviceId,
@@ -1489,7 +1704,7 @@ export class MobileHttpServer {
 
     // Dynamic routes under /api/conversations/:id/...
     const convMatch = pathname.match(
-      /^\/api\/conversations\/([^/]+)(?:\/(transcript|messages|media|artifacts(?:\/content)?))?$/,
+      /^\/api\/conversations\/([^/]+)(?:\/(transcript|messages|media|uploads|artifacts(?:\/content)?))?$/,
     );
     if (convMatch) {
       const conversationId = safeDecodeSegment(convMatch[1] ?? '');
@@ -1571,6 +1786,48 @@ export class MobileHttpServer {
         return;
       }
 
+      if (subResource === 'uploads' && method === 'POST') {
+        if (this.isReadOnly()) {
+          sendJson(
+            res,
+            403,
+            { ok: false, error: 'Bridge is in read-only mode', code: 'READ_ONLY' },
+            transport,
+          );
+          return;
+        }
+        if (!this.backend.uploadMedia) {
+          sendJson(
+            res,
+            501,
+            {
+              ok: false,
+              error: 'Image upload is not supported by this backend',
+              code: 'NOT_IMPLEMENTED',
+            },
+            transport,
+          );
+          return;
+        }
+        const buffer = await readBinaryBody(req, SECURITY.MAX_UPLOAD_IMAGE_BYTES);
+        const safeHeaderName = sanitizeHeaderFileName(
+          getSingleHeader(req, 'x-file-name') ?? getSingleHeader(req, 'x-upload-filename'),
+        );
+        const uploadedInfo = await this.backend.uploadMedia(conversationId, buffer, {
+          contentType: getSingleHeader(req, 'content-type'),
+          originalName: safeHeaderName,
+        });
+        this.auth.audit.log('image_uploaded', {
+          deviceId: session.device.deviceId,
+          conversationId,
+          fileName: uploadedInfo.fileName,
+          mimeType: uploadedInfo.mimeType,
+          sizeBytes: uploadedInfo.sizeBytes,
+        });
+        sendJson(res, 201, { ok: true, data: uploadedInfo }, transport);
+        return;
+      }
+
       if (subResource === 'messages' && method === 'POST') {
         if (this.isReadOnly()) {
           sendJson(
@@ -1586,22 +1843,68 @@ export class MobileHttpServer {
           SECURITY.MAX_HTTP_BODY_BYTES,
         )) as Partial<SendMessageRequest>;
         const content = typeof body.content === 'string' ? body.content.trim() : '';
-        if (!content) {
+
+        let attachments: string[] | undefined;
+        if (body.attachments !== undefined) {
+          if (!Array.isArray(body.attachments)) {
+            sendJson(
+              res,
+              400,
+              { ok: false, error: 'attachments must be an array', code: 'INVALID_ARGUMENT' },
+              transport,
+            );
+            return;
+          }
+          if (body.attachments.length > SECURITY.MAX_ATTACHMENTS_PER_MESSAGE) {
+            sendJson(
+              res,
+              400,
+              {
+                ok: false,
+                error: `At most ${SECURITY.MAX_ATTACHMENTS_PER_MESSAGE} attachments are allowed per message`,
+                code: 'INVALID_ARGUMENT',
+              },
+              transport,
+            );
+            return;
+          }
+          const validated: string[] = [];
+          for (const item of body.attachments) {
+            if (typeof item !== 'string' || !UPLOAD_IMAGE_FILENAME_RE.test(item)) {
+              sendJson(
+                res,
+                400,
+                { ok: false, error: 'Invalid attachment file name', code: 'INVALID_ARGUMENT' },
+                transport,
+              );
+              return;
+            }
+            validated.push(item);
+          }
+          if (validated.length > 0) {
+            attachments = validated;
+          }
+        }
+
+        const attachmentCount = attachments?.length ?? 0;
+        if (content.length === 0 && attachmentCount === 0) {
           sendJson(
             res,
             400,
-            { ok: false, error: 'content is required', code: 'INVALID_ARGUMENT' },
+            { ok: false, error: 'content or attachments is required', code: 'INVALID_ARGUMENT' },
             transport,
           );
           return;
         }
         const result = await this.backend.sendMessage(conversationId, content, {
           title: MOBILE_MESSAGE_TITLE,
+          ...(attachments ? { attachments } : {}),
         });
         this.auth.audit.log('message_sent', {
           deviceId: session.device.deviceId,
           conversationId,
           contentLength: content.length,
+          attachmentCount,
         });
         sendJson(res, 200, { ok: true, data: result }, transport);
         return;

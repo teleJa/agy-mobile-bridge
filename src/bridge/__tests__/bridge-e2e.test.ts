@@ -26,7 +26,9 @@ import {
   MOBILE_MESSAGE_TITLE,
   MOBILE_ROUTES,
   mobileRouteHelpers,
+  SECURITY,
   SESSION_COOKIE_NAME,
+  UPLOAD_IMAGE_FILENAME_RE,
   WS_CLOSE_CODES,
   WS_PATH,
 } from '../../shared/protocol.js';
@@ -40,6 +42,8 @@ import type {
   PairExchangeResponse,
   SessionMeResponse,
   TranscriptEntry,
+  TranscriptPageResponse,
+  UploadedImageInfo,
   WsServerEvent,
 } from '../../shared/types.js';
 import type {
@@ -69,9 +73,10 @@ function rawHttp(options: {
   method?: string;
   path: string;
   headers?: Record<string, string>;
-  body?: string;
+  body?: string | Buffer;
 }): Promise<RawHttpResult> {
   return new Promise((resolve, reject) => {
+    let settled = false;
     const req = httpRequest(
       {
         hostname: '127.0.0.1',
@@ -84,6 +89,8 @@ function rawHttp(options: {
         const chunks: Buffer[] = [];
         res.on('data', (c: Buffer) => chunks.push(c));
         res.on('end', () => {
+          if (settled) return;
+          settled = true;
           const bodyBuffer = Buffer.concat(chunks);
           resolve({
             status: res.statusCode ?? 0,
@@ -94,7 +101,11 @@ function rawHttp(options: {
         });
       },
     );
-    req.on('error', reject);
+    req.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
     if (options.body !== undefined) {
       req.write(options.body);
     }
@@ -140,6 +151,7 @@ function createMockBackend() {
       readGitDiff: true,
       toolApprovals: false,
       interactiveQuestions: false,
+      uploadImage: true,
     },
     async listProjects() {
       return [
@@ -1321,6 +1333,623 @@ describe('bridge end-to-end: Control API + Mobile HTTP/WS security + pairing + l
       });
       assert.equal(noSrcRes.status, 400);
       assert.equal(JSON.parse(noSrcRes.body).code, 'INVALID_QUERY');
+    } finally {
+      await controller.dispose();
+      await backend.dispose?.();
+      await new Promise<void>((resolveClose) => lsServer.close(() => resolveClose()));
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('supports unmocked cross-layer mobile image upload, deferred prompt creation, message delivery, transcript parsing, media streaming, and security rejections', async () => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'agy-bridge-upload-e2e-'));
+    const dataDir = join(tmpRoot, 'plugin-data');
+    const mobileUiDir = join(tmpRoot, 'mobile-ui');
+    const appDataDir = join(tmpRoot, 'app-data');
+    const configDir = join(tmpRoot, 'config');
+    const projectDir = join(tmpRoot, 'proj-alpha');
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(mobileUiDir, { recursive: true });
+    mkdirSync(join(configDir, 'projects'), { recursive: true });
+    mkdirSync(projectDir, { recursive: true });
+    writeFileSync(join(mobileUiDir, 'index.html'), '<!doctype html><html><body>ok</body></html>');
+
+    const projId = 'proj-upload-001';
+    const createdConvId = 'conv-upload-e2e-001';
+    const lsCsrf = 'ls-csrf-upload-e2e';
+    const existingConvs = new Set<string>();
+    const recordedCreateBodies: Array<Record<string, unknown>> = [];
+
+    writeFileSync(
+      join(configDir, 'projects', `${projId}.json`),
+      JSON.stringify({
+        id: projId,
+        name: 'Upload Project',
+        projectResources: {
+          resources: [{ folderUri: pathToFileURL(projectDir).toString() }],
+        },
+      }),
+    );
+
+    // Fake agentapi that simulates real Antigravity writing SYSTEM_MESSAGE into transcript.jsonl
+    const fakeAgentApi = join(tmpRoot, 'fake-agentapi-e2e.mjs');
+    const counterPath = join(tmpRoot, 'step-counter.txt');
+    writeFileSync(counterPath, '0');
+    writeFileSync(
+      fakeAgentApi,
+      [
+        '#!/usr/bin/env node',
+        "import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';",
+        "import { join } from 'node:path';",
+        'const args = process.argv.slice(2);',
+        'const titleIdx = args.indexOf("--title");',
+        'const title = titleIdx >= 0 ? args[titleIdx + 1] : "Mobile Connect";',
+        'const convId = args[args.length - 2];',
+        'const content = args[args.length - 1];',
+        `const appDataDir = ${JSON.stringify(appDataDir)};`,
+        `const counterPath = ${JSON.stringify(counterPath)};`,
+        'const stepIndex = Number(readFileSync(counterPath, "utf8").trim() || "0");',
+        'writeFileSync(counterPath, String(stepIndex + 1));',
+        'const logsDir = join(appDataDir, "brain", convId, ".system_generated", "logs");',
+        'mkdirSync(logsDir, { recursive: true });',
+        'const sysContent = `The following is a <SYSTEM_MESSAGE> not actually sent by the user.\\n\\n<SYSTEM_MESSAGE>\\n[Message] timestamp=2026-12-11T05:50:00Z sender=agy-mobile-bridge/bridge title=${title} priority=MESSAGE_PRIORITY_HIGH content=${content}\\n</SYSTEM_MESSAGE>`;',
+        'appendFileSync(join(logsDir, "transcript.jsonl"), JSON.stringify({ step_index: stepIndex, source: "SYSTEM", type: "SYSTEM_MESSAGE", status: "DONE", created_at: "2026-12-11T05:50:00Z", content: sysContent }) + "\\n");',
+        'process.stdout.write(JSON.stringify({ ok: true }));',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+
+    const lsServer = createHttpServer((req, res) => {
+      if (req.headers['x-antigravity-csrf-token'] !== lsCsrf) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 'permission_denied', message: 'bad csrf' }));
+        return;
+      }
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as Record<
+          string,
+          unknown
+        >;
+        if (req.url === '/product.v1.ConversationService/CreateConversation') {
+          recordedCreateBodies.push(body);
+          existingConvs.add(createdConvId);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              conversation: {
+                id: createdConvId,
+                metadata: {
+                  projectId: (body.projectId as string) || 'outside-of-project',
+                  createTime: '2026-12-11T05:49:00Z',
+                },
+                annotations: { title: (body.title as string) || 'Deferred Chat' },
+                state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-11T05:49:00Z' },
+              },
+            }),
+          );
+          return;
+        }
+        if (req.url === '/product.v1.ConversationService/GetConversation') {
+          const requestedId = String(body.conversationId ?? '');
+          if (!existingConvs.has(requestedId)) {
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ code: 'not_found', message: 'not found' }));
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              id: requestedId,
+              metadata: { projectId: projId, createTime: '2026-12-11T05:49:00Z' },
+              annotations: { title: 'Deferred Chat' },
+              state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-11T05:50:00Z' },
+            }),
+          );
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+
+    await new Promise<void>((resolveListen) => lsServer.listen(0, '127.0.0.1', () => resolveListen()));
+    const lsAddr = lsServer.address();
+    assert.ok(lsAddr && typeof lsAddr === 'object');
+
+    const backend = createDesktopSyncBackend({
+      lsAddress: `127.0.0.1:${lsAddr.port}`,
+      csrfToken: lsCsrf,
+      agentApiExe: fakeAgentApi,
+      appDataDir,
+      configDir,
+    });
+    const controller = new BridgeController({
+      dataDir,
+      backend,
+      mobileUiDir,
+      env: { ...process.env, [ENV_ALLOW_LOOPBACK]: '1' },
+      detectTailscaleFn: async () => ({
+        available: false,
+        binaryPath: null,
+        dnsName: null,
+        nodeName: null,
+        tailscaleIp: null,
+        certDomains: [],
+        error: null,
+      }),
+    });
+
+    // Valid minimal 1x1 PNG bytes
+    const realPngBytes = Buffer.from(
+      '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082',
+      'hex',
+    );
+
+    try {
+      const started = await controller.start({ mode: 'loopback' });
+      assert.ok(started.transport);
+      assert.ok(started.pairing);
+      const { localPort, host, origin } = started.transport;
+      const pairCode = started.pairing.pairUrl.split('#c=')[1] ?? '';
+
+      const pairRes = await rawHttp({
+        port: localPort,
+        method: 'POST',
+        path: MOBILE_ROUTES.PAIR_EXCHANGE,
+        headers: { Host: host, Origin: origin, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: pairCode }),
+      });
+      assert.equal(pairRes.status, 200);
+      const pairBody = JSON.parse(pairRes.body) as MobileApiResponse<PairExchangeResponse>;
+      assert.equal(pairBody.ok, true);
+      const csrfToken = pairBody.ok ? pairBody.data.csrfToken : '';
+      assert.equal(pairBody.ok ? pairBody.data.capabilities.uploadImage : false, true);
+      const setCookieRaw = pairRes.headers['set-cookie'];
+      const cookiePair =
+        (Array.isArray(setCookieRaw) ? setCookieRaw[0] ?? '' : setCookieRaw ?? '').split(';')[0] ??
+        '';
+
+      // 1. Create empty conversation with deferInitialPrompt: true
+      const createRes = await rawHttp({
+        port: localPort,
+        method: 'POST',
+        path: MOBILE_ROUTES.CONVERSATIONS,
+        headers: {
+          Host: host,
+          Origin: origin,
+          Cookie: cookiePair,
+          [CSRF_HEADER_NAME]: csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          projectId: projId,
+          model: 'flash',
+          prompt: '',
+          deferInitialPrompt: true,
+        }),
+      });
+      assert.equal(createRes.status, 201, `Expected 201, got ${createRes.status}: ${createRes.body}`);
+      const createJson = JSON.parse(createRes.body) as MobileApiResponse<ConversationSummary>;
+      assert.equal(createJson.ok, true);
+      assert.equal(createJson.ok ? createJson.data.id : '', createdConvId);
+      assert.equal(recordedCreateBodies.length, 1);
+      assert.equal('prompt' in recordedCreateBodies[0], false);
+
+      // 2. Upload real PNG bytes to POST /api/conversations/:id/uploads
+      const uploadRes = await rawHttp({
+        port: localPort,
+        method: 'POST',
+        path: mobileRouteHelpers.conversationUploads(createdConvId),
+        headers: {
+          Host: host,
+          Origin: origin,
+          Cookie: cookiePair,
+          [CSRF_HEADER_NAME]: csrfToken,
+          'Content-Type': 'image/png',
+          'Content-Length': String(realPngBytes.length),
+          'X-File-Name': 'photo.png',
+        },
+        body: realPngBytes,
+      });
+      assert.equal(uploadRes.status, 201, `Expected 201, got ${uploadRes.status}: ${uploadRes.body}`);
+      const uploadJson = JSON.parse(uploadRes.body) as MobileApiResponse<UploadedImageInfo>;
+      assert.equal(uploadJson.ok, true);
+      assert.ok(uploadJson.ok);
+      assert.match(uploadJson.data.fileName, UPLOAD_IMAGE_FILENAME_RE);
+      assert.equal(uploadJson.data.mimeType, 'image/png');
+      assert.equal(uploadJson.data.sizeBytes, realPngBytes.length);
+      assert.equal(
+        uploadJson.data.mediaUrl,
+        mobileRouteHelpers.conversationMedia(createdConvId, uploadJson.data.fileName),
+      );
+
+      // 3. Send message with text + attachment AND image-only message
+      const sendTextRes = await rawHttp({
+        port: localPort,
+        method: 'POST',
+        path: mobileRouteHelpers.conversationMessages(createdConvId),
+        headers: {
+          Host: host,
+          Origin: origin,
+          Cookie: cookiePair,
+          [CSRF_HEADER_NAME]: csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          content: '请帮我看看这张图',
+          attachments: [uploadJson.data.fileName],
+        }),
+      });
+      assert.equal(sendTextRes.status, 200, `Expected 200, got ${sendTextRes.status}: ${sendTextRes.body}`);
+
+      const sendImageOnlyRes = await rawHttp({
+        port: localPort,
+        method: 'POST',
+        path: mobileRouteHelpers.conversationMessages(createdConvId),
+        headers: {
+          Host: host,
+          Origin: origin,
+          Cookie: cookiePair,
+          [CSRF_HEADER_NAME]: csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          content: '',
+          attachments: [uploadJson.data.fileName],
+        }),
+      });
+      assert.equal(
+        sendImageOnlyRes.status,
+        200,
+        `Expected 200, got ${sendImageOnlyRes.status}: ${sendImageOnlyRes.body}`,
+      );
+
+      // 4. GET transcript returns parsed images and stripped content
+      const transcriptRes = await rawHttp({
+        port: localPort,
+        path: mobileRouteHelpers.conversationTranscript(createdConvId),
+        headers: { Host: host, Cookie: cookiePair },
+      });
+      assert.equal(transcriptRes.status, 200);
+      const transcriptJson = JSON.parse(
+        transcriptRes.body,
+      ) as MobileApiResponse<TranscriptPageResponse>;
+      assert.equal(transcriptJson.ok, true);
+      assert.ok(transcriptJson.ok);
+      assert.equal(transcriptJson.data.entries.length, 2);
+
+      const firstEntry = transcriptJson.data.entries[0];
+      assert.equal(firstEntry.role, 'user');
+      assert.equal(firstEntry.viaMobile, true);
+      assert.equal(firstEntry.content, '请帮我看看这张图');
+      assert.equal(firstEntry.images?.length, 1);
+      assert.ok(firstEntry.images?.[0]?.src.endsWith(uploadJson.data.fileName));
+      assert.ok(firstEntry.rawContent?.includes('<MOBILE_ATTACHED_IMAGES>'));
+
+      const secondEntry = transcriptJson.data.entries[1];
+      assert.equal(secondEntry.role, 'user');
+      assert.equal(secondEntry.viaMobile, true);
+      assert.equal(secondEntry.content, '');
+      assert.equal(secondEntry.images?.length, 1);
+
+      // 5. GET media via both transcript absolute path AND returned mediaUrl streams identical PNG bytes
+      for (const mediaPath of [
+        mobileRouteHelpers.conversationMedia(createdConvId, firstEntry.images![0].src),
+        uploadJson.data.mediaUrl,
+      ]) {
+        const mediaRes = await rawHttp({
+          port: localPort,
+          path: mediaPath,
+          headers: { Host: host, Cookie: cookiePair },
+        });
+        assert.equal(mediaRes.status, 200);
+        assert.equal(mediaRes.headers['content-type'], 'image/png');
+        assert.deepEqual(mediaRes.bodyBuffer, realPngBytes);
+      }
+
+      // 6. Verify audit log recorded image_uploaded & message_sent with attachmentCount
+      const auditLines = readFileSync(join(dataDir, DATA_FILES.AUDIT_LOG), 'utf8')
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+      assert.ok(
+        auditLines.some(
+          (ev) =>
+            ev.event === 'image_uploaded' &&
+            ev.conversationId === createdConvId &&
+            ev.fileName === uploadJson.data.fileName &&
+            ev.mimeType === 'image/png' &&
+            ev.sizeBytes === realPngBytes.length,
+        ),
+        'Expected image_uploaded audit log entry',
+      );
+      assert.ok(
+        auditLines.some(
+          (ev) =>
+            ev.event === 'message_sent' &&
+            ev.conversationId === createdConvId &&
+            ev.attachmentCount === 1,
+        ),
+        'Expected message_sent audit log entry with attachmentCount=1',
+      );
+
+      // 7. Negative E2E cases
+      // 7a. Unauthenticated -> 401
+      const unauthUpload = await rawHttp({
+        port: localPort,
+        method: 'POST',
+        path: mobileRouteHelpers.conversationUploads(createdConvId),
+        headers: {
+          Host: host,
+          Origin: origin,
+          'Content-Type': 'image/png',
+          'Content-Length': String(realPngBytes.length),
+        },
+        body: realPngBytes,
+      });
+      assert.equal(unauthUpload.status, 401);
+
+      // 7b. Missing CSRF -> 403
+      const noCsrfUpload = await rawHttp({
+        port: localPort,
+        method: 'POST',
+        path: mobileRouteHelpers.conversationUploads(createdConvId),
+        headers: {
+          Host: host,
+          Origin: origin,
+          Cookie: cookiePair,
+          'Content-Type': 'image/png',
+          'Content-Length': String(realPngBytes.length),
+        },
+        body: realPngBytes,
+      });
+      assert.equal(noCsrfUpload.status, 403);
+      assert.equal(JSON.parse(noCsrfUpload.body).code, 'INVALID_CSRF');
+
+      // 7c. SVG -> 415 UNSUPPORTED_MEDIA_TYPE
+      const svgPayload = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>');
+      const svgUpload = await rawHttp({
+        port: localPort,
+        method: 'POST',
+        path: mobileRouteHelpers.conversationUploads(createdConvId),
+        headers: {
+          Host: host,
+          Origin: origin,
+          Cookie: cookiePair,
+          [CSRF_HEADER_NAME]: csrfToken,
+          'Content-Type': 'image/svg+xml',
+          'Content-Length': String(svgPayload.length),
+        },
+        body: svgPayload,
+      });
+      assert.equal(svgUpload.status, 415);
+      assert.equal(JSON.parse(svgUpload.body).code, 'UNSUPPORTED_MEDIA_TYPE');
+
+      // 7d. Spoofed PNG header (image/png with non-PNG body) -> 415 UNSUPPORTED_MEDIA_TYPE
+      const spoofUpload = await rawHttp({
+        port: localPort,
+        method: 'POST',
+        path: mobileRouteHelpers.conversationUploads(createdConvId),
+        headers: {
+          Host: host,
+          Origin: origin,
+          Cookie: cookiePair,
+          [CSRF_HEADER_NAME]: csrfToken,
+          'Content-Type': 'image/png',
+          'Content-Length': String(svgPayload.length),
+        },
+        body: svgPayload,
+      });
+      assert.equal(spoofUpload.status, 415);
+      assert.equal(JSON.parse(spoofUpload.body).code, 'UNSUPPORTED_MEDIA_TYPE');
+
+      // 7e. Empty upload body -> 400 INVALID_ARGUMENT
+      const emptyUpload = await rawHttp({
+        port: localPort,
+        method: 'POST',
+        path: mobileRouteHelpers.conversationUploads(createdConvId),
+        headers: {
+          Host: host,
+          Origin: origin,
+          Cookie: cookiePair,
+          [CSRF_HEADER_NAME]: csrfToken,
+          'Content-Type': 'image/png',
+          'Content-Length': '0',
+        },
+        body: Buffer.alloc(0),
+      });
+      assert.equal(emptyUpload.status, 400);
+      assert.equal(JSON.parse(emptyUpload.body).code, 'INVALID_ARGUMENT');
+
+      // 7f. >10 MiB payload (declared Content-Length, streaming chunked, AND real fetch()) -> 413 PAYLOAD_TOO_LARGE
+      const oversizedHeaderUpload = await new Promise<RawHttpResult>((resolveReq, rejectReq) => {
+        let settled = false;
+        const req = httpRequest(
+          {
+            hostname: '127.0.0.1',
+            port: localPort,
+            method: 'POST',
+            path: mobileRouteHelpers.conversationUploads(createdConvId),
+            headers: {
+              Host: host,
+              Origin: origin,
+              Cookie: cookiePair,
+              [CSRF_HEADER_NAME]: csrfToken,
+              'Content-Type': 'image/png',
+              'Content-Length': String(SECURITY.MAX_UPLOAD_IMAGE_BYTES + 1),
+            },
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (c: Buffer) => chunks.push(c));
+            res.on('end', () => {
+              if (settled) return;
+              settled = true;
+              const bodyBuffer = Buffer.concat(chunks);
+              req.destroy();
+              resolveReq({
+                status: res.statusCode ?? 0,
+                headers: res.headers,
+                body: bodyBuffer.toString('utf8'),
+                bodyBuffer,
+              });
+            });
+          },
+        );
+        req.on('error', (err) => {
+          if (settled) return;
+          settled = true;
+          rejectReq(err);
+        });
+        // Flush headers + first bytes; server aborts immediately with 413 Connection: close
+        req.write(Buffer.alloc(64));
+      });
+      assert.equal(oversizedHeaderUpload.status, 413);
+      assert.equal(JSON.parse(oversizedHeaderUpload.body).code, 'PAYLOAD_TOO_LARGE');
+
+      const oversizedStreamUpload = await new Promise<RawHttpResult>((resolveReq, rejectReq) => {
+        let settled = false;
+        let responseStarted = false;
+        const req = httpRequest(
+          {
+            hostname: '127.0.0.1',
+            port: localPort,
+            method: 'POST',
+            path: mobileRouteHelpers.conversationUploads(createdConvId),
+            headers: {
+              Host: host,
+              Origin: origin,
+              Cookie: cookiePair,
+              [CSRF_HEADER_NAME]: csrfToken,
+              'Content-Type': 'image/png',
+              'Transfer-Encoding': 'chunked',
+            },
+          },
+          (res) => {
+            responseStarted = true;
+            const chunks: Buffer[] = [];
+            res.on('data', (c: Buffer) => chunks.push(c));
+            res.on('end', () => {
+              if (settled) return;
+              settled = true;
+              const bodyBuffer = Buffer.concat(chunks);
+              req.destroy();
+              resolveReq({
+                status: res.statusCode ?? 0,
+                headers: res.headers,
+                body: bodyBuffer.toString('utf8'),
+                bodyBuffer,
+              });
+            });
+          },
+        );
+        req.on('error', (err) => {
+          if (settled || responseStarted) return;
+          settled = true;
+          rejectReq(err);
+        });
+        // Stream 11 MiB in backpressure-aware chunks until server responds 413
+        const chunk = Buffer.alloc(256 * 1024, 0x41);
+        let written = 0;
+        const totalChunks = 44;
+        const writeNext = (): void => {
+          while (written < totalChunks) {
+            if (settled || responseStarted || req.destroyed) return;
+            written += 1;
+            const ok = req.write(chunk);
+            if (!ok) {
+              req.once('drain', writeNext);
+              return;
+            }
+          }
+          if (!settled && !responseStarted && !req.destroyed) {
+            req.end();
+          }
+        };
+        writeNext();
+      });
+      assert.equal(oversizedStreamUpload.status, 413);
+      assert.equal(JSON.parse(oversizedStreamUpload.body).code, 'PAYLOAD_TOO_LARGE');
+
+      // Real fetch() with >10 MiB body must receive clean HTTP 413 JSON (zero ECONNRESET/EPIPE)
+      const fetchOversizedRes = await fetch(
+        `${origin}${mobileRouteHelpers.conversationUploads(createdConvId)}`,
+        {
+          method: 'POST',
+          headers: {
+            Origin: origin,
+            Cookie: cookiePair,
+            [CSRF_HEADER_NAME]: csrfToken,
+            'Content-Type': 'image/png',
+          },
+          body: Buffer.alloc(SECURITY.MAX_UPLOAD_IMAGE_BYTES + 64 * 1024, 0x42),
+        },
+      );
+      assert.equal(fetchOversizedRes.status, 413);
+      const fetchOversizedJson = (await fetchOversizedRes.json()) as { ok: boolean; code?: string };
+      assert.equal(fetchOversizedJson.ok, false);
+      assert.equal(fetchOversizedJson.code, 'PAYLOAD_TOO_LARGE');
+
+      // 7g. Unknown conversation -> 404 NOT_FOUND and no orphan brain dir created
+      const fakeConvId = 'conv-does-not-exist-404';
+      const unknownConvUpload = await rawHttp({
+        port: localPort,
+        method: 'POST',
+        path: mobileRouteHelpers.conversationUploads(fakeConvId),
+        headers: {
+          Host: host,
+          Origin: origin,
+          Cookie: cookiePair,
+          [CSRF_HEADER_NAME]: csrfToken,
+          'Content-Type': 'image/png',
+          'Content-Length': String(realPngBytes.length),
+        },
+        body: realPngBytes,
+      });
+      assert.equal(unknownConvUpload.status, 404);
+      assert.equal(JSON.parse(unknownConvUpload.body).code, 'NOT_FOUND');
+      assert.equal(existsSync(join(appDataDir, 'brain', fakeConvId)), false);
+
+      // 7g. Path traversal attachment -> 400 INVALID_ARGUMENT
+      const traversalMsg = await rawHttp({
+        port: localPort,
+        method: 'POST',
+        path: mobileRouteHelpers.conversationMessages(createdConvId),
+        headers: {
+          Host: host,
+          Origin: origin,
+          Cookie: cookiePair,
+          [CSRF_HEADER_NAME]: csrfToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          content: 'sneaky',
+          attachments: ['../outside.png'],
+        }),
+      });
+      assert.equal(traversalMsg.status, 400);
+      assert.equal(JSON.parse(traversalMsg.body).code, 'INVALID_ARGUMENT');
+
+      // 7h. readOnly mode -> 403 READ_ONLY
+      controller.setReadOnly(true);
+      const roUpload = await rawHttp({
+        port: localPort,
+        method: 'POST',
+        path: mobileRouteHelpers.conversationUploads(createdConvId),
+        headers: {
+          Host: host,
+          Origin: origin,
+          Cookie: cookiePair,
+          [CSRF_HEADER_NAME]: csrfToken,
+          'Content-Type': 'image/png',
+          'Content-Length': String(realPngBytes.length),
+        },
+        body: realPngBytes,
+      });
+      assert.equal(roUpload.status, 403);
+      assert.equal(JSON.parse(roUpload.body).code, 'READ_ONLY');
     } finally {
       await controller.dispose();
       await backend.dispose?.();

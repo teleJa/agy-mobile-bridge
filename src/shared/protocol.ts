@@ -93,6 +93,7 @@ export const MOBILE_ROUTES = {
   CONVERSATION_ARTIFACTS: '/api/conversations/:id/artifacts',
   CONVERSATION_ARTIFACT_CONTENT: '/api/conversations/:id/artifacts/content',
   CONVERSATION_MEDIA: '/api/conversations/:id/media',
+  CONVERSATION_UPLOADS: '/api/conversations/:id/uploads',
   PROJECT_GIT_DIFF: '/api/projects/:id/git-diff',
   APP_UPDATE_LATEST: '/api/app-update/latest',
   APP_UPDATE_APK: '/api/app-update/apk',
@@ -111,6 +112,8 @@ export const mobileRouteHelpers = {
     `/api/conversations/${encodeURIComponent(id)}/artifacts/content?path=${encodeURIComponent(relativePath)}`,
   conversationMedia: (id: string, src: string): string =>
     `/api/conversations/${encodeURIComponent(id)}/media?src=${encodeURIComponent(src)}`,
+  conversationUploads: (id: string): string =>
+    `/api/conversations/${encodeURIComponent(id)}/uploads`,
   projectGitDiff: (projectId: string): string =>
     `/api/projects/${encodeURIComponent(projectId)}/git-diff`,
 } as const;
@@ -157,8 +160,14 @@ export const SECURITY = {
   MAX_DIFF_BYTES: 256 * 1024,
   MAX_ARTIFACT_BYTES: 2 * 1024 * 1024,
   MAX_MEDIA_BYTES: 20 * 1024 * 1024,
+  MAX_UPLOAD_IMAGE_BYTES: 10 * 1024 * 1024,
+  MAX_ATTACHMENTS_PER_MESSAGE: 4,
   AUDIT_MAX_BYTES: 5 * 1024 * 1024,
 } as const;
+
+export const MAX_UPLOAD_IMAGE_BYTES = SECURITY.MAX_UPLOAD_IMAGE_BYTES;
+export const MAX_ATTACHMENTS_PER_MESSAGE = SECURITY.MAX_ATTACHMENTS_PER_MESSAGE;
+export const UPLOAD_IMAGE_FILENAME_RE = /^mobile_\d+_[a-f0-9]{8,16}\.(png|jpg|webp|gif)$/;
 
 export const DEFAULT_TAILSCALE_HTTPS_PORT = 8443;
 

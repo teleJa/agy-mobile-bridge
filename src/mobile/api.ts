@@ -15,9 +15,11 @@ import type {
   PairExchangeRequest,
   PairExchangeResponse,
   ProjectSummary,
+  SendMessageRequest,
   SendMessageResponse,
   SessionMeResponse,
   TranscriptPageResponse,
+  UploadedImageInfo,
 } from '../shared/types.js';
 
 export class ApiError extends Error {
@@ -206,8 +208,22 @@ export function getFriendlyErrorMessage(err: unknown): string {
     if (err.code === 'INVALID_PAIR_CODE') {
       return '配对码无效，请在桌面端确认最新二维码后重新扫码。';
     }
+    if (err.status === 413 || err.code === 'PAYLOAD_TOO_LARGE') {
+      return '图片超过 10MB 上限，请选择较小的图片。';
+    }
+    if (err.status === 415 || err.code === 'UNSUPPORTED_MEDIA_TYPE') {
+      return '仅支持 PNG / JPG / WebP / GIF 图片。';
+    }
     if (err.status === 403 && err.code === 'READ_ONLY') {
       return '桌面端当前开启了只读监控模式，请先关闭只读后再操作。';
+    }
+    if (
+      err.status === 403 &&
+      (err.code === 'INVALID_CSRF' ||
+        err.code === 'CSRF_INVALID' ||
+        err.code === 'CSRF_MISSING')
+    ) {
+      return '安全校验已失效，请刷新页面后重试。';
     }
     if (err.status === 401) {
       return '设备登录状态已失效或已被桌面端撤销，请重新扫码配对。';
@@ -350,15 +366,89 @@ export async function getTranscript(
   return requestJson<TranscriptPageResponse>(url);
 }
 
+function sanitizeUploadFileName(raw?: string): string | null {
+  if (!raw) return null;
+  // eslint-disable-next-line no-control-regex
+  const cleaned = raw.replace(/[\u0000-\u001f\u007f/\\]+/g, '_').trim();
+  if (!cleaned) return null;
+  return cleaned.slice(0, 120);
+}
+
+export async function uploadConversationImage(
+  conversationId: string,
+  blob: Blob,
+  opts?: { mimeType?: string; fileName?: string; signal?: AbortSignal },
+): Promise<UploadedImageInfo> {
+  const url = mobileRouteHelpers.conversationUploads(conversationId);
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    'Content-Type': opts?.mimeType || blob.type || 'application/octet-stream',
+  };
+
+  if (memoryCsrfToken) {
+    headers[CSRF_HEADER_NAME] = memoryCsrfToken;
+  }
+
+  const sanitizedName = sanitizeUploadFileName(opts?.fileName);
+  if (sanitizedName) {
+    headers['X-File-Name'] = encodeURIComponent(sanitizedName);
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers,
+      credentials: 'same-origin',
+      cache: 'no-store',
+      body: blob,
+      signal: opts?.signal,
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw err;
+    }
+    throw new ApiError('无法连接到桌面端桥接服务，请检查 Tailscale 或网络状态', 0, 'NETWORK_ERROR');
+  }
+
+  let payload: MobileApiResponse<UploadedImageInfo> | null = null;
+  try {
+    payload = (await res.json()) as MobileApiResponse<UploadedImageInfo>;
+  } catch {
+    payload = null;
+  }
+
+  if (!res.ok || !payload || !payload.ok) {
+    const code = payload && !payload.ok ? payload.code : undefined;
+    const rawMessage =
+      payload && !payload.ok && payload.error
+        ? payload.error
+        : `上传图片失败 (${res.status})`;
+
+    if (res.status === 401 && unauthorizedHandler) {
+      unauthorizedHandler(code);
+    }
+
+    throw new ApiError(rawMessage, res.status, code);
+  }
+
+  return payload.data;
+}
+
 export async function sendMessage(
   conversationId: string,
   content: string,
+  opts?: { attachments?: string[] },
 ): Promise<SendMessageResponse> {
+  const body: SendMessageRequest = { content };
+  if (opts?.attachments && opts.attachments.length > 0) {
+    body.attachments = opts.attachments;
+  }
   return requestJson<SendMessageResponse>(
     mobileRouteHelpers.conversationMessages(conversationId),
     {
       method: 'POST',
-      body: { content },
+      body,
       requireCsrf: true,
     },
   );

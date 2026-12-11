@@ -64,6 +64,7 @@ function makeSampleStatus(overrides: Partial<BridgeStatus> = {}): BridgeStatus {
         readGitDiff: true,
         toolApprovals: false,
         interactiveQuestions: false,
+        uploadImage: true,
       },
     },
     tailscaleAvailable: true,

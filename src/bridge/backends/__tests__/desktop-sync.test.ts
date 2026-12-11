@@ -2,9 +2,13 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import {
   appendFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
+  readFileSync,
   rmSync,
+  statSync,
   symlinkSync,
   truncateSync,
   writeFileSync,
@@ -14,13 +18,18 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { pathToFileURL } from 'node:url';
+import { UPLOAD_IMAGE_FILENAME_RE } from '../../../shared/protocol.js';
 import {
   createDesktopSyncBackend,
   DESKTOP_SYNC_CAPABILITIES,
+  detectUploadedImageType,
+  extractMobileAttachedImages,
   extractUploadedImages,
   parseTranscriptJsonl,
   parseTranscriptLine,
   safeResolveArtifactPath,
+  stripMobileAttachedImages,
+  UnsupportedMediaTypeError,
   unwrapUserRequest,
 } from '../desktop-sync.js';
 import type { TranscriptUpdateEvent } from '../types.js';
@@ -128,6 +137,157 @@ describe('desktop-sync transcript parsing (empirical Stage 1 formats)', () => {
     assert.equal(entry.content, '[board] new message #4');
   });
 
+  it('extracts and strips <MOBILE_ATTACHED_IMAGES> for mobile SYSTEM_MESSAGE (text+images and image-only) and USER_INPUT', () => {
+    const mobileWithText = JSON.stringify({
+      step_index: 6,
+      source: 'SYSTEM',
+      type: 'SYSTEM_MESSAGE',
+      status: 'DONE',
+      created_at: '2026-12-11T05:40:00Z',
+      content: [
+        'The following is a <SYSTEM_MESSAGE> not actually sent by the user.',
+        '',
+        '<SYSTEM_MESSAGE>',
+        '[Message] timestamp=2026-12-11T05:40:00Z sender=agy-mobile-bridge/bridge title=Mobile Connect priority=MESSAGE_PRIORITY_HIGH content=请分析这两张截图',
+        '',
+        '<MOBILE_ATTACHED_IMAGES>',
+        'The user attached 2 image(s) from Mobile Connect. Use `read_file` on each absolute path below to inspect them:',
+        '- /workspace/brain/conv-1/.user_uploaded/mobile_1700000000000_abcdef012345.png',
+        '- /workspace/brain/conv-1/.user_uploaded/mobile_1700000000001_123456789abc.webp',
+        '- /workspace/brain/conv-1/.user_uploaded/mobile_1700000000000_abcdef012345.png',
+        '- /workspace/brain/conv-1/.user_uploaded/not-an-image.txt',
+        '</MOBILE_ATTACHED_IMAGES>',
+        '</SYSTEM_MESSAGE>',
+      ].join('\n'),
+    });
+    const entryWithText = parseTranscriptLine(mobileWithText);
+    assert.ok(entryWithText);
+    assert.equal(entryWithText.role, 'user');
+    assert.equal(entryWithText.viaMobile, true);
+    assert.equal(entryWithText.content, '请分析这两张截图');
+    assert.ok(entryWithText.rawContent?.includes('<MOBILE_ATTACHED_IMAGES>'));
+    assert.deepEqual(entryWithText.images, [
+      {
+        src: '/workspace/brain/conv-1/.user_uploaded/mobile_1700000000000_abcdef012345.png',
+        alt: 'mobile_1700000000000_abcdef012345.png',
+      },
+      {
+        src: '/workspace/brain/conv-1/.user_uploaded/mobile_1700000000001_123456789abc.webp',
+        alt: 'mobile_1700000000001_123456789abc.webp',
+      },
+    ]);
+
+    const mobileImageOnly = JSON.stringify({
+      step_index: 7,
+      source: 'SYSTEM',
+      type: 'SYSTEM_MESSAGE',
+      status: 'DONE',
+      created_at: '2026-12-11T05:41:00Z',
+      content: [
+        'The following is a <SYSTEM_MESSAGE> not actually sent by the user.',
+        '',
+        '<SYSTEM_MESSAGE>',
+        '[Message] timestamp=2026-12-11T05:41:00Z sender=agy-mobile-bridge/bridge title=Mobile Connect priority=MESSAGE_PRIORITY_HIGH content=<MOBILE_ATTACHED_IMAGES>',
+        'The user sent 1 image(s) from Mobile Connect without extra text. Use `read_file` on each absolute path below to inspect them:',
+        '- /workspace/brain/conv-1/.user_uploaded/mobile_1700000000002_deadbeef1234.jpg',
+        '</MOBILE_ATTACHED_IMAGES>',
+        '</SYSTEM_MESSAGE>',
+      ].join('\n'),
+    });
+    const entryImageOnly = parseTranscriptLine(mobileImageOnly);
+    assert.ok(entryImageOnly);
+    assert.equal(entryImageOnly.role, 'user');
+    assert.equal(entryImageOnly.viaMobile, true);
+    assert.equal(entryImageOnly.content, '');
+    assert.ok(entryImageOnly.rawContent?.includes('<MOBILE_ATTACHED_IMAGES>'));
+    assert.deepEqual(entryImageOnly.images, [
+      {
+        src: '/workspace/brain/conv-1/.user_uploaded/mobile_1700000000002_deadbeef1234.jpg',
+        alt: 'mobile_1700000000002_deadbeef1234.jpg',
+      },
+    ]);
+
+    const userInputMerged = JSON.stringify({
+      step_index: 8,
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      status: 'DONE',
+      created_at: '2026-12-11T05:42:00Z',
+      content: [
+        '<USER_REQUEST>',
+        'Compare these',
+        '',
+        '<MOBILE_ATTACHED_IMAGES>',
+        '- /workspace/brain/conv-1/.user_uploaded/mobile_1700000000003_aaaa1111bbbb.gif',
+        '- /workspace/brain/conv-1/.user_uploaded/desktop_01.png',
+        '</MOBILE_ATTACHED_IMAGES>',
+        '</USER_REQUEST>',
+        '<ADDITIONAL_METADATA>',
+        'The user has uploaded 1 image(s):',
+        '- /workspace/brain/conv-1/.user_uploaded/desktop_01.png',
+        '</ADDITIONAL_METADATA>',
+      ].join('\n'),
+    });
+    const entryUserMerged = parseTranscriptLine(userInputMerged);
+    assert.ok(entryUserMerged);
+    assert.equal(entryUserMerged.content, 'Compare these');
+    assert.deepEqual(entryUserMerged.images, [
+      {
+        src: '/workspace/brain/conv-1/.user_uploaded/desktop_01.png',
+        alt: 'desktop_01.png',
+      },
+      {
+        src: '/workspace/brain/conv-1/.user_uploaded/mobile_1700000000003_aaaa1111bbbb.gif',
+        alt: 'mobile_1700000000003_aaaa1111bbbb.gif',
+      },
+    ]);
+
+    assert.equal(stripMobileAttachedImages('Plain text'), 'Plain text');
+    assert.deepEqual(extractMobileAttachedImages('No tags here'), []);
+  });
+
+  it('detects magic bytes for PNG/JPEG/GIF/WebP and rejects SVG/text/HTML/truncated/empty buffers', () => {
+    assert.deepEqual(
+      detectUploadedImageType(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00])),
+      { ext: 'png', mimeType: 'image/png' },
+    );
+    assert.deepEqual(detectUploadedImageType(Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00])), {
+      ext: 'jpg',
+      mimeType: 'image/jpeg',
+    });
+    assert.deepEqual(detectUploadedImageType(Buffer.from('GIF87a\x01\x00', 'ascii')), {
+      ext: 'gif',
+      mimeType: 'image/gif',
+    });
+    assert.deepEqual(detectUploadedImageType(Buffer.from('GIF89a\x01\x00', 'ascii')), {
+      ext: 'gif',
+      mimeType: 'image/gif',
+    });
+    assert.deepEqual(detectUploadedImageType(Buffer.from('RIFF\x10\x00\x00\x00WEBPVP8 ', 'ascii')), {
+      ext: 'webp',
+      mimeType: 'image/webp',
+    });
+
+    const invalidPayloads: Array<[string, Buffer]> = [
+      ['empty buffer', Buffer.alloc(0)],
+      ['SVG markup', Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>')],
+      ['HTML document', Buffer.from('<!doctype html><html><body>hi</body></html>')],
+      ['plain text', Buffer.from('hello world')],
+      ['truncated PNG', Buffer.from([0x89, 0x50, 0x4e, 0x47])],
+      ['truncated JPEG', Buffer.from([0xff, 0xd8])],
+      ['truncated GIF', Buffer.from('GIF89', 'ascii')],
+      ['non-WEBP RIFF', Buffer.from('RIFF\x00\x00\x00\x00WAVE', 'ascii')],
+    ];
+    for (const [label, buf] of invalidPayloads) {
+      assert.throws(
+        () => detectUploadedImageType(buf),
+        (err: unknown) =>
+          err instanceof UnsupportedMediaTypeError && err.code === 'UNSUPPORTED_MEDIA_TYPE',
+        `Expected UnsupportedMediaTypeError for ${label}`,
+      );
+    }
+  });
+
   it('parses PLANNER_RESPONSE with thinking, usage, and JSON-stringified tool_calls args', () => {
     const line = JSON.stringify({
       step_index: 10,
@@ -221,6 +381,7 @@ describe('desktop-sync backend end-to-end with temp fixtures & mock LS', () => {
   const otherProjectId = 'proj-other-002';
   let mockRunState = 'RUN_STATE_IDLE';
   const recordedListCalls: Array<Record<string, unknown>> = [];
+  const recordedCreateCalls: Array<Record<string, unknown>> = [];
 
   before(async () => {
     rootTmp = mkdtempSync(join(tmpdir(), 'agy-desktop-sync-test-'));
@@ -428,6 +589,7 @@ describe('desktop-sync backend end-to-end with temp fixtures & mock LS', () => {
           return;
         }
         if (req.url === '/product.v1.ConversationService/CreateConversation') {
+          recordedCreateCalls.push(body);
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(
             JSON.stringify({
@@ -771,6 +933,197 @@ describe('desktop-sync backend end-to-end with temp fixtures & mock LS', () => {
     assert.equal(captured.ls, lsAddress);
     assert.equal(captured.csrf, csrfToken);
     assert.equal(captured.proxy, null);
+    await backend.dispose?.();
+  });
+
+  it('supports createConversation with deferInitialPrompt: true and still rejects empty prompt otherwise', async () => {
+    const backend = createDesktopSyncBackend({ lsAddress, csrfToken, appDataDir, configDir });
+
+    await assert.rejects(
+      () => backend.createConversation({ projectId, model: 'flash', prompt: '   ' }),
+      (err: unknown) =>
+        (err as { code?: string }).code === 'INVALID_ARGUMENT' &&
+        /Prompt cannot be empty/i.test((err as Error).message),
+    );
+
+    recordedCreateCalls.length = 0;
+    const created = await backend.createConversation({
+      projectId,
+      model: 'flash',
+      title: 'Deferred Image Chat',
+      prompt: '',
+      deferInitialPrompt: true,
+    });
+    assert.equal(created.id, 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee');
+    assert.equal(recordedCreateCalls.length, 1);
+    assert.equal('prompt' in recordedCreateCalls[0], false);
+    assert.equal(recordedCreateCalls[0].model, 'flash');
+    assert.equal(recordedCreateCalls[0].projectId, projectId);
+    assert.equal(recordedCreateCalls[0].title, 'Deferred Image Chat');
+
+    await backend.dispose?.();
+  });
+
+  it('uploads validated images atomically, rejects spoofed/SVG/unknown-conv uploads, and validates sendMessage attachments', async () => {
+    const fakeBin = join(rootTmp, 'fake-agentapi-attach.mjs');
+    const capturedPath = join(rootTmp, 'captured-attach-args.json');
+    writeFileSync(
+      fakeBin,
+      `#!/usr/bin/env node\nimport { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(capturedPath)}, JSON.stringify({ argv: process.argv.slice(2) }));\nprocess.stdout.write(JSON.stringify({ ok: true }));\n`,
+      { mode: 0o755 },
+    );
+
+    const backend = createDesktopSyncBackend({
+      lsAddress,
+      csrfToken,
+      agentApiExe: fakeBin,
+      appDataDir,
+      configDir,
+    });
+    assert.ok(backend.uploadMedia);
+
+    const pngBuf = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x02]);
+    const uploaded = await backend.uploadMedia(convId, pngBuf, { contentType: 'image/png' });
+    assert.match(uploaded.fileName, UPLOAD_IMAGE_FILENAME_RE);
+    assert.equal(uploaded.mimeType, 'image/png');
+    assert.equal(uploaded.sizeBytes, pngBuf.length);
+    assert.ok(uploaded.mediaUrl.includes(encodeURIComponent(uploaded.fileName)));
+
+    const uploadDir = join(appDataDir, 'brain', convId, '.user_uploaded');
+    const storedPath = join(uploadDir, uploaded.fileName);
+    assert.equal(existsSync(storedPath), true);
+    assert.deepEqual(readFileSync(storedPath), pngBuf);
+    assert.equal(statSync(storedPath).mode & 0o777, 0o600);
+    assert.equal(
+      readdirSync(uploadDir).some((name) => name.startsWith('.tmp.')),
+      false,
+      'Expected no leftover temp files after atomic rename',
+    );
+
+    // Spoofed Content-Type: image/png with SVG payload -> UnsupportedMediaTypeError (415)
+    await assert.rejects(
+      () =>
+        backend.uploadMedia!(convId, Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>'), {
+          contentType: 'image/png',
+        }),
+      (err: unknown) =>
+        err instanceof UnsupportedMediaTypeError && err.code === 'UNSUPPORTED_MEDIA_TYPE',
+    );
+
+    // Explicit SVG Content-Type even with PNG bytes -> UnsupportedMediaTypeError (415)
+    await assert.rejects(
+      () => backend.uploadMedia!(convId, pngBuf, { contentType: 'image/svg+xml' }),
+      (err: unknown) =>
+        err instanceof UnsupportedMediaTypeError && err.code === 'UNSUPPORTED_MEDIA_TYPE',
+    );
+
+    // Non-existent conversation -> NOT_FOUND and must NOT create orphan brain dir
+    const unknownConvId = '99999999-9999-9999-9999-999999999999';
+    await assert.rejects(
+      () => backend.uploadMedia!(unknownConvId, pngBuf, { contentType: 'image/png' }),
+      (err: unknown) => (err as { code?: string }).code === 'NOT_FOUND',
+    );
+    assert.equal(existsSync(join(appDataDir, 'brain', unknownConvId)), false);
+
+    // Valid sendMessage with text + attachment
+    await backend.sendMessage(convId, 'Check this photo', { attachments: [uploaded.fileName] });
+    const capturedWithText = JSON.parse(readFileSync(capturedPath, 'utf8')) as { argv: string[] };
+    const deliveredWithText = capturedWithText.argv[capturedWithText.argv.length - 1] ?? '';
+    assert.ok(deliveredWithText.startsWith('Check this photo\n\n<MOBILE_ATTACHED_IMAGES>\n'));
+    assert.ok(deliveredWithText.includes(uploaded.fileName));
+    assert.ok(deliveredWithText.includes('read_file'));
+
+    // Valid sendMessage with image-only (empty text)
+    await backend.sendMessage(convId, '', { attachments: [uploaded.fileName] });
+    const capturedImageOnly = JSON.parse(readFileSync(capturedPath, 'utf8')) as { argv: string[] };
+    const deliveredImageOnly = capturedImageOnly.argv[capturedImageOnly.argv.length - 1] ?? '';
+    assert.ok(deliveredImageOnly.startsWith('<MOBILE_ATTACHED_IMAGES>\n'));
+    assert.ok(deliveredImageOnly.includes('without extra text'));
+    assert.ok(deliveredImageOnly.includes(uploaded.fileName));
+
+    // Reject path traversal, non-existent file, >4 attachments, symlink escape
+    await assert.rejects(
+      () => backend.sendMessage(convId, 'bad', { attachments: ['../foo.png'] }),
+      (err: unknown) => (err as { code?: string }).code === 'INVALID_ARGUMENT',
+    );
+    await assert.rejects(
+      () =>
+        backend.sendMessage(convId, 'missing', {
+          attachments: ['mobile_1700000000000_deadbeef1234.png'],
+        }),
+      (err: unknown) => (err as { code?: string }).code === 'INVALID_ARGUMENT',
+    );
+    await assert.rejects(
+      () =>
+        backend.sendMessage(convId, 'too many', {
+          attachments: [
+            uploaded.fileName,
+            uploaded.fileName,
+            uploaded.fileName,
+            uploaded.fileName,
+            uploaded.fileName,
+          ],
+        }),
+      (err: unknown) => (err as { code?: string }).code === 'INVALID_ARGUMENT',
+    );
+
+    const symlinkName = 'mobile_1700000000999_abcdefabcdef.png';
+    symlinkSync(outsideImageFile, join(uploadDir, symlinkName));
+    await assert.rejects(
+      () => backend.sendMessage(convId, 'symlink', { attachments: [symlinkName] }),
+      (err: unknown) => (err as { code?: string }).code === 'INVALID_ARGUMENT',
+    );
+
+    // Truncated mobile SYSTEM_MESSAGE in transcript.jsonl (missing closing </SYSTEM_MESSAGE>)
+    // must still be promoted to user + viaMobile with stripped content & extracted images from transcript_full.jsonl
+    const truncConvId = 'bbbbbbbb-cccc-dddd-eeee-ffffffffffff';
+    const truncLogsDir = join(appDataDir, 'brain', truncConvId, '.system_generated', 'logs');
+    mkdirSync(truncLogsDir, { recursive: true });
+    const longBody = '分析这个日志：' + 'A'.repeat(2500);
+    const fullMobileContent = [
+      'The following is a <SYSTEM_MESSAGE> not actually sent by the user.',
+      '',
+      '<SYSTEM_MESSAGE>',
+      `[Message] timestamp=2026-12-11T05:55:00Z sender=agy-mobile-bridge/bridge title=Mobile Connect priority=MESSAGE_PRIORITY_HIGH content=${longBody}`,
+      '',
+      '<MOBILE_ATTACHED_IMAGES>',
+      'The user attached 1 image(s) from Mobile Connect. Use `read_file` on each absolute path below to inspect them:',
+      `- ${storedPath}`,
+      '</MOBILE_ATTACHED_IMAGES>',
+      '</SYSTEM_MESSAGE>',
+    ].join('\n');
+    const compactTruncated = fullMobileContent.slice(0, 400) + '... [truncated]';
+    writeFileSync(
+      join(truncLogsDir, 'transcript.jsonl'),
+      JSON.stringify({
+        step_index: 0,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        created_at: '2026-12-11T05:55:00Z',
+        content: compactTruncated,
+        truncated_fields: ['content'],
+      }) + '\n',
+    );
+    writeFileSync(
+      join(truncLogsDir, 'transcript_full.jsonl'),
+      JSON.stringify({
+        step_index: 0,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        created_at: '2026-12-11T05:55:00Z',
+        content: fullMobileContent,
+      }) + '\n',
+    );
+    const truncPage = await backend.getTranscript(truncConvId);
+    assert.equal(truncPage.entries.length, 1);
+    assert.equal(truncPage.entries[0].role, 'user');
+    assert.equal(truncPage.entries[0].viaMobile, true);
+    assert.equal(truncPage.entries[0].content, longBody);
+    assert.equal(truncPage.entries[0].images?.length, 1);
+    assert.equal(truncPage.entries[0].images?.[0]?.src, storedPath);
+
     await backend.dispose?.();
   });
 });
