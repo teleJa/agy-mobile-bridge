@@ -416,7 +416,7 @@ export function PanelApp() {
     }
 
     let cancelled = false;
-    const app = new App({ name: 'Mobile Connect', version: '0.6.0' }, {});
+    const app = new App({ name: 'Mobile Connect', version: '0.7.0' }, {});
     appRef.current = app;
 
     // Register handlers BEFORE connect() per MCP Apps lifecycle rules.
@@ -1107,7 +1107,7 @@ export function PanelApp() {
                 </svg>
               </a>
               <span className="mc-version-pill" data-testid="about-version-pill">
-                v{status?.version ?? '0.6.0'}
+                v{status?.version ?? '0.7.0'}
               </span>
             </div>
 
@@ -1290,7 +1290,7 @@ export function PanelApp() {
                     {pluginUpdate.installedVersion ??
                       pluginUpdate.latestVersion ??
                       status?.version ??
-                      '0.6.0'}
+                      '0.7.0'}
                     ，正在等待服务自动重载（若未自动生效可重新打开插件）
                   </span>
                 </div>
@@ -1426,7 +1426,7 @@ export function PanelApp() {
       {/* Concise capability footnote */}
       <footer className="mc-footer">
         <span>Desktop Sync · 支持对话列表、步骤同步、产出物与只读 Git Diff</span>
-        <span>v{status?.version ?? '0.6.0'}</span>
+        <span>v{status?.version ?? '0.7.0'}</span>
       </footer>
     </div>
   );

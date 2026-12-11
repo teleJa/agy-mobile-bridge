@@ -1,6 +1,6 @@
 {
   "name": "agy-mobile-bridge",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "private": true,
   "type": "module",
   "description": "Antigravity plugin that lets you connect a mobile device to desktop Antigravity by scanning a QR code over Tailscale Serve.",

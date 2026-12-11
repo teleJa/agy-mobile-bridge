@@ -25,7 +25,7 @@ import {
 import type { BridgeStatus, ControlApiResponse, ConversationSummary } from '../../shared/types.js';
 import type { SessionBackend } from '../backends/types.js';
 import { ControlApiServer } from '../control-api.js';
-import { BridgeController } from '../index.js';
+import { BRIDGE_VERSION, BridgeController } from '../index.js';
 import {
   checkForPluginUpdate,
   compareSemver,
@@ -1080,9 +1080,12 @@ describe('PluginUpdateManager idle gate, major-version policy, concurrency & Con
     });
 
     try {
-      writePluginTree(pluginDir, '0.6.0');
-      const { zipBuffer, sha256 } = buildRealPluginZip('0.7.0');
-      const { fetcher } = makeReleaseFetcher('0.7.0', zipBuffer, sha256);
+      const parsedCurrent = parseSemver(BRIDGE_VERSION);
+      assert.ok(parsedCurrent);
+      const nextVersion = `${parsedCurrent.major}.${parsedCurrent.minor + 1}.0`;
+      writePluginTree(pluginDir, BRIDGE_VERSION);
+      const { zipBuffer, sha256 } = buildRealPluginZip(nextVersion);
+      const { fetcher } = makeReleaseFetcher(nextVersion, zipBuffer, sha256);
 
       const controller = new BridgeController({
         dataDir,
@@ -1139,7 +1142,7 @@ describe('PluginUpdateManager idle gate, major-version policy, concurrency & Con
         assert.equal(checkRes.json.ok, true);
         if (checkRes.json.ok) {
           assert.equal(checkRes.json.data.pluginUpdate.state, 'available');
-          assert.equal(checkRes.json.data.pluginUpdate.latestVersion, '0.7.0');
+          assert.equal(checkRes.json.data.pluginUpdate.latestVersion, nextVersion);
         }
 
         // 3. Running / cancelling / throwing listConversations MUST block idle auto-install
@@ -1157,11 +1160,11 @@ describe('PluginUpdateManager idle gate, major-version policy, concurrency & Con
         assert.equal(installRes.json.ok, true);
         if (installRes.json.ok) {
           assert.equal(installRes.json.data.pluginUpdate.state, 'installed');
-          assert.equal(installRes.json.data.pluginUpdate.installedVersion, '0.7.0');
+          assert.equal(installRes.json.data.pluginUpdate.installedVersion, nextVersion);
         }
         assert.equal(
           JSON.parse(readFileSync(join(pluginDir, 'plugin.json'), 'utf8')).version,
-          '0.7.0',
+          nextVersion,
         );
       } finally {
         await controlApi.stop();

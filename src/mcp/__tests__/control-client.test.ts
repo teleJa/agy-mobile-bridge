@@ -19,7 +19,7 @@ import { createMobileConnectMcpServer } from '../server.js';
 function makeSampleStatus(overrides: Partial<BridgeStatus> = {}): BridgeStatus {
   return {
     state: 'running',
-    version: '0.6.0',
+    version: '0.7.0',
     pid: process.pid,
     startedAt: '2026-12-03T03:00:00Z',
     readOnly: false,
@@ -79,7 +79,7 @@ function makeSampleStatus(overrides: Partial<BridgeStatus> = {}): BridgeStatus {
       autoCheck: true,
       autoInstall: false,
       state: 'idle',
-      currentVersion: '0.6.0',
+      currentVersion: '0.7.0',
       canInstall: false,
       lastError: null,
     },
@@ -199,7 +199,7 @@ describe('MCP control-client', () => {
             pluginUpdate: {
               ...currentStatus.pluginUpdate,
               state: 'available',
-              latestVersion: '0.7.0',
+              latestVersion: '0.8.0',
               canInstall: true,
               checkedAt: '2026-12-11T07:00:00.000Z',
               lastError: null,
@@ -215,7 +215,7 @@ describe('MCP control-client', () => {
             pluginUpdate: {
               ...currentStatus.pluginUpdate,
               state: 'installed',
-              installedVersion: '0.7.0',
+              installedVersion: '0.8.0',
               installedAt: '2026-12-11T07:01:00.000Z',
               canInstall: false,
               lastError: null,
@@ -249,7 +249,7 @@ describe('MCP control-client', () => {
   it('detects stale dead PID in bridge-control.json', () => {
     writeFileSync(
       join(tmpDataDir, DATA_FILES.CONTROL_INFO),
-      JSON.stringify({ pid: 999999, port: 12345, token, startedAt: '', version: '0.6.0' }),
+      JSON.stringify({ pid: 999999, port: 12345, token, startedAt: '', version: '0.7.0' }),
     );
     const info = readControlBridgeInfo(tmpDataDir);
     assert.equal(info.ok, false);
@@ -268,7 +268,7 @@ describe('MCP control-client', () => {
         port: addr.port,
         token,
         startedAt: '2026-12-03T03:00:00Z',
-        version: '0.6.0',
+        version: '0.7.0',
       }),
     );
 
@@ -338,7 +338,7 @@ describe('MCP control-client', () => {
     assert.equal(checked.ok, true);
     if (checked.ok) {
       assert.equal(checked.data.pluginUpdate.state, 'available');
-      assert.equal(checked.data.pluginUpdate.latestVersion, '0.7.0');
+      assert.equal(checked.data.pluginUpdate.latestVersion, '0.8.0');
       assert.equal(checked.data.pluginUpdate.canInstall, true);
     }
 
@@ -346,7 +346,7 @@ describe('MCP control-client', () => {
     assert.equal(installed.ok, true);
     if (installed.ok) {
       assert.equal(installed.data.pluginUpdate.state, 'installed');
-      assert.equal(installed.data.pluginUpdate.installedVersion, '0.7.0');
+      assert.equal(installed.data.pluginUpdate.installedVersion, '0.8.0');
       assert.equal(installed.data.pluginUpdate.canInstall, false);
     }
 

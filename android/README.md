@@ -1,6 +1,6 @@
 # Antigravity Mobile Connect — Android Client (`work.tbruce.agymobile`)
 
-Native Android client (`v0.6.0`) embedding Tailscale's user-space Go `tsnet` network stack (`libagytsnet.so`). Connect to your desktop Antigravity Mobile Connect bridge by scanning a QR code — **no external Tailscale VPN app required** on the phone, and **no Google Play Services** dependency.
+Native Android client (`v0.7.0`) embedding Tailscale's user-space Go `tsnet` network stack (`libagytsnet.so`). Connect to your desktop Antigravity Mobile Connect bridge by scanning a QR code — **no external Tailscale VPN app required** on the phone, and **no Google Play Services** dependency.
 
 ## Architecture
 
@@ -34,11 +34,11 @@ Native Android client (`v0.6.0`) embedding Tailscale's user-space Go `tsnet` net
 
 ## Versioning, Persistent Signing & Automated Releases
 
-- Default version in `app/build.gradle.kts`: `versionCode = 9`, `versionName = "0.6.0"` (shown in the app footer as `v<versionName> (build <versionCode>)`).
+- Default version in `app/build.gradle.kts`: `versionCode = 10`, `versionName = "0.7.0"` (shown in the app footer as `v<versionName> (build <versionCode>)`).
 - Override versions via Gradle properties without editing source files:
 
 ```bash
-./gradlew --no-daemon assembleRelease -Pagymobile.versionCode=9 -Pagymobile.versionName=0.6.0
+./gradlew --no-daemon assembleRelease -Pagymobile.versionCode=10 -Pagymobile.versionName=0.7.0
 ```
 
 - **Persistent Signing & Release Keystore**: When all four environment variables are set (`AGY_KEYSTORE_FILE`, `AGY_KEYSTORE_PASSWORD`, `AGY_KEY_ALIAS`, `AGY_KEY_PASSWORD`), Gradle creates a `persistent` signing config applied to both `debug` and `release` build types (`isMinifyEnabled = false` so JNI, ZXing, and WebView reflection remain intact). Using the same signing certificate across builds guarantees seamless in-app upgrades without uninstalling. If unset, `debug` falls back to the standard local Android debug keystore.
@@ -49,7 +49,7 @@ Native Android client (`v0.6.0`) embedding Tailscale's user-space Go `tsnet` net
 ```bash
 node android/scripts/sign-release-manifest.mjs \
   --verify latest.json \
-  --apk agy-mobile-connect-v0.6.0-arm64.apk
+  --apk agy-mobile-connect-v0.7.0-arm64.apk
 ```
 
 ## Security Hardening
@@ -96,8 +96,8 @@ Common options:
 # Build with persistent signing and publish update package to desktop bridge updates/ dir
 ./android/scripts/build-local.sh \
   --persistent-signing \
-  --version-code 9 \
-  --version-name 0.6.0 \
+  --version-code 10 \
+  --version-name 0.7.0 \
   --notes "Release notes" \
   --publish
 
@@ -113,8 +113,8 @@ To offload NDK and Gradle compilation to a separate macOS or Linux build host:
 ./android/scripts/build-remote.sh --host user@<remote-host>
 # Or with env vars:
 REMOTE_HOST=user@<remote-host> ./android/scripts/build-remote.sh \
-  --version-code 9 \
-  --version-name 0.6.0 \
+  --version-code 10 \
+  --version-name 0.7.0 \
   --notes "Release notes"
 ```
 

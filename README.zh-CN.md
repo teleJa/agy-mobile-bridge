@@ -5,7 +5,7 @@
 [![CI](https://github.com/teleJa/agy-mobile-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/teleJa/agy-mobile-bridge/actions/workflows/ci.yml)
 [![Release APK](https://github.com/teleJa/agy-mobile-bridge/actions/workflows/release-apk.yml/badge.svg)](https://github.com/teleJa/agy-mobile-bridge/actions/workflows/release-apk.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-[![Version](https://img.shields.io/badge/version-v0.6.0-brightgreen.svg)](https://github.com/teleJa/agy-mobile-bridge/releases)
+[![Version](https://img.shields.io/badge/version-v0.7.0-brightgreen.svg)](https://github.com/teleJa/agy-mobile-bridge/releases)
 
 **Antigravity Mobile Connect（`agy-mobile-bridge`）** 是一款面向 **Google Antigravity（Antigravity 2.0）** 的开源、自托管手机远程控制桥接工具。它基于官方 **Antigravity Plugin Sidecar + MCP App** 规范构建，配套内置用户态 Go `tsnet` 的原生 **Android 客户端**（不占用手机系统 VPN 槽位、免装外部 Tailscale App 与 Google Play 服务），也支持同一 Tailscale Tailnet 下的 iOS 及任意手机浏览器。桌面端一键扫码即可实时同步对话、思考与工具步骤、产出物与只读 Git Diff —— **零云端中转**、**零公网端口暴露**、**零 CDP / Electron 魔改**。
 
@@ -57,7 +57,7 @@
 
 | 模块 | 能力说明 |
 | ---- | -------- |
-| **桌面端控制面板** | 官方 MCP App 深度集成在左侧栏 **Plugins → Mobile Connect**（全宽视图）及对话右侧栏（`+` 菜单）。支持一键启停、刷新二维码、**持久化默认新建模型设置**（与手机端实时 WebSocket 双向同步）、切换只读监控模式，以及单设备/全部设备即时吊销。 |
+| **桌面端控制面板** | 官方 MCP App 深度集成在左侧栏 **Plugins → Mobile Connect**（全宽视图）及对话右侧栏（`+` 菜单）。支持一键启停、刷新二维码、**持久化默认新建模型设置**（与手机端实时 WebSocket 双向同步）、切换只读监控模式、单设备/全部设备即时吊销，以及内置**关于与更新**卡片支持**桌面端插件自动更新**（**Stable / Beta** 更新通道、每 12 小时自动后台检查、可选空闲时 `SHA-256` 校验原子热安装，无需重启 Antigravity）。 |
 | **免 VPN Android 客户端** | 原生 Kotlin + Material 3 DayNight + WebView 客户端（`work.tbruce.agymobile`），内置 Go `tsnet`（`libagytsnet.so`）与离线 ZXing 扫码器，不占用系统 VPN 通道、零 Google Play Services 依赖；支持**多桌面列表、自定义备注与顶栏一键切换**（切换前预探测在线状态，保留独立会话 Cookie），以及原生 WebView 相册选图与相机拍照上传。 |
 | **零弹窗移动 ChatUI** | ChatGPT/Claude 风格现代移动端工作台（Android WebView 或同一 Tailnet 下任意手机浏览器）：打开即达**零弹窗新建对话画布**（底部集成项目与模型胶囊 + 快捷卡片），支持**移动端图片上传**（相册/相机/剪贴板粘贴 1–4 张图，客户端自动压缩缩放，支持对话内点击灯箱放大），通过**左侧滑出历史抽屉**切换分组对话，按需呼出**工作区底部抽屉**查阅产出物与只读 `git diff`。 |
 | **桌面对话实时同步** | 使用桌面/手机同步的默认模型或临时指定模型发起新对话、通过 `agentapi send-message` 追加后续指令与**图片附件**（上传至桌面端 `.user_uploaded/` 目录并交由 Agent 通过 `read_file` 查看）、基于 `transcript.jsonl` 增量推送思考/工具步骤与运行状态、预览 Markdown/图片产出物并查看项目只读 `git diff`。 |
@@ -131,7 +131,7 @@ sh ./install.sh
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-- **覆盖升级**：重新执行 `sh ./install.sh` 或 `.\install.ps1`（或直接发给 Agent 升级）。安装器采用临时目录原子替换插件，**完整保留** `~/.gemini/antigravity/plugin_data/agy-mobile-bridge/`（已配对设备、默认模型偏好与审计日志），且绝不修改 `~/.gemini/config/config.json`。若升级前旧版 Sidecar 已在运行，在 Antigravity 插件设置中关闭再开启一次 **Mobile Connect**（或重启 Antigravity）即可加载新版。
+- **覆盖升级**：可直接在桌面端 **Mobile Connect** 面板的**关于与更新**卡片中一键检查并热更新插件（支持 **Stable / Beta** 通道切换、每 12 小时自动检查，以及可选空闲时 `SHA-256` 校验原子热安装，无需重启 Antigravity），也可重新执行 `sh ./install.sh` 或 `.\install.ps1`（或直接发给 Agent 升级）。升级过程采用临时目录原子替换插件，**完整保留** `~/.gemini/antigravity/plugin_data/agy-mobile-bridge/`（已配对设备、默认模型偏好与审计日志），且绝不修改 `~/.gemini/config/config.json`。若通过命令行手动覆盖安装且旧版 Sidecar 已在运行，在 Antigravity 插件设置中关闭再开启一次 **Mobile Connect**（或重启 Antigravity）即可加载新版。
 - **卸载**：执行 `sh ./uninstall.sh`（macOS / Linux）或 `powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1`（Windows）。**默认保留 `plugin_data`**（同时兼容 `--keep-settings` 参数作为友好无操作项）；如需连同已配对设备与配置一并清理，请显式追加 `--purge-data`（Windows 为 `-PurgeData`）。卸载不会影响其他插件、账号、`config.json` 或原生对话记录。
 
 ---
@@ -177,8 +177,8 @@ REMOTE_HOST=user@<remote-host> ./android/scripts/build-remote.sh
 ```bash
 ./android/scripts/build-local.sh \
   --persistent-signing \
-  --version-code 9 \
-  --version-name 0.6.0 \
+  --version-code 10 \
+  --version-name 0.7.0 \
   --notes "本地自定义构建" \
   --publish
 ```
