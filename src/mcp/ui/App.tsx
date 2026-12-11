@@ -3,16 +3,21 @@ import {
   applyDocumentTheme,
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
+import type { MouseEvent } from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   DEFAULT_MODEL_ID,
   MCP_TOOLS,
   MODEL_CATALOG,
+  PLUGIN_GITHUB_URL,
 } from '../../shared/protocol.js';
 import type {
   BridgeStatus,
   ControlSetDefaultModelRequest,
+  ControlSetUpdateSettingsRequest,
   DeviceRecord,
+  PluginUpdateStatus,
+  UpdateChannel,
 } from '../../shared/types.js';
 
 interface ToolStructuredResponse {
@@ -36,6 +41,11 @@ interface MockHandlers {
     deviceId?: string;
     all?: boolean;
   }) => Promise<ToolStructuredResponse> | ToolStructuredResponse;
+  setUpdateSettings?: (
+    params: ControlSetUpdateSettingsRequest,
+  ) => Promise<ToolStructuredResponse> | ToolStructuredResponse;
+  checkPluginUpdate?: () => Promise<ToolStructuredResponse> | ToolStructuredResponse;
+  installPluginUpdate?: () => Promise<ToolStructuredResponse> | ToolStructuredResponse;
 }
 
 declare global {
@@ -62,6 +72,19 @@ function qrSvgToDataUri(svg: string): string | null {
   const trimmed = svg.trim();
   if (!trimmed.startsWith('<svg')) return null;
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(trimmed)}`;
+}
+
+function safeHttpsUrl(rawUrl: string | undefined): string | null {
+  if (!rawUrl) return null;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:' || parsed.username !== '' || parsed.password !== '') {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
 }
 
 function formatCountdown(expiresAt: string, nowMs: number): {
@@ -139,6 +162,7 @@ export function PanelApp() {
   );
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [copiedUrl, setCopiedUrl] = useState(false);
+  const [showReleaseNotes, setShowReleaseNotes] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [hostConnected, setHostConnected] = useState(isMockMode);
 
@@ -249,6 +273,112 @@ export function PanelApp() {
                 }
               : prev,
           );
+          return null;
+        }
+        if (name === MCP_TOOLS.SET_UPDATE_SETTINGS) {
+          const params: ControlSetUpdateSettingsRequest = {};
+          if (args.updateChannel === 'stable' || args.updateChannel === 'beta') {
+            params.updateChannel = args.updateChannel;
+          }
+          if (typeof args.autoCheckUpdates === 'boolean') {
+            params.autoCheckUpdates = args.autoCheckUpdates;
+          }
+          if (typeof args.autoInstallUpdates === 'boolean') {
+            params.autoInstallUpdates = args.autoInstallUpdates;
+          }
+          if (handlers?.setUpdateSettings) return await handlers.setUpdateSettings(params);
+          setStatus((prev) => {
+            if (!prev) return prev;
+            const currentUpdate: PluginUpdateStatus = prev.pluginUpdate ?? {
+              channel: 'stable',
+              autoCheck: true,
+              autoInstall: false,
+              state: 'idle',
+              currentVersion: prev.version,
+              canInstall: false,
+            };
+            const channelChanged =
+              params.updateChannel !== undefined &&
+              params.updateChannel !== currentUpdate.channel;
+            return {
+              ...prev,
+              pluginUpdate: {
+                ...currentUpdate,
+                ...(params.updateChannel !== undefined
+                  ? { channel: params.updateChannel }
+                  : {}),
+                ...(params.autoCheckUpdates !== undefined
+                  ? { autoCheck: params.autoCheckUpdates }
+                  : {}),
+                ...(params.autoInstallUpdates !== undefined
+                  ? { autoInstall: params.autoInstallUpdates }
+                  : {}),
+                ...(channelChanged
+                  ? {
+                      state: currentUpdate.state === 'installed' ? 'installed' : 'idle',
+                      latestVersion: undefined,
+                      releaseUrl: undefined,
+                      releaseNotes: undefined,
+                      prerelease: undefined,
+                      canInstall: false,
+                      checkedAt: undefined,
+                      lastError: null,
+                    }
+                  : {}),
+              },
+            };
+          });
+          return null;
+        }
+        if (name === MCP_TOOLS.CHECK_PLUGIN_UPDATE) {
+          if (handlers?.checkPluginUpdate) return await handlers.checkPluginUpdate();
+          setStatus((prev) => {
+            if (!prev) return prev;
+            const currentUpdate: PluginUpdateStatus = prev.pluginUpdate ?? {
+              channel: 'stable',
+              autoCheck: true,
+              autoInstall: false,
+              state: 'idle',
+              currentVersion: prev.version,
+              canInstall: false,
+            };
+            return {
+              ...prev,
+              pluginUpdate: {
+                ...currentUpdate,
+                state: 'current',
+                checkedAt: new Date().toISOString(),
+                lastError: null,
+              },
+            };
+          });
+          return null;
+        }
+        if (name === MCP_TOOLS.INSTALL_PLUGIN_UPDATE) {
+          if (handlers?.installPluginUpdate) return await handlers.installPluginUpdate();
+          setStatus((prev) => {
+            if (!prev) return prev;
+            const currentUpdate: PluginUpdateStatus = prev.pluginUpdate ?? {
+              channel: 'stable',
+              autoCheck: true,
+              autoInstall: false,
+              state: 'idle',
+              currentVersion: prev.version,
+              canInstall: false,
+            };
+            const targetVersion = currentUpdate.latestVersion ?? prev.version;
+            return {
+              ...prev,
+              pluginUpdate: {
+                ...currentUpdate,
+                state: 'installed',
+                installedVersion: targetVersion,
+                installedAt: new Date().toISOString(),
+                canInstall: false,
+                lastError: null,
+              },
+            };
+          });
           return null;
         }
         return status ? { ok: true, status } : null;
@@ -415,6 +545,46 @@ export function PanelApp() {
     }
   }, [status?.transport?.origin]);
 
+  const openExternalUrl = useCallback(async (rawUrl: string | undefined) => {
+    const url = safeHttpsUrl(rawUrl);
+    if (!url) return;
+    const app = appRef.current;
+    if (app && typeof app.openLink === 'function') {
+      try {
+        const res = await app.openLink({ url });
+        if (!res?.isError) return;
+      } catch {
+        // Fall back to window.open below
+      }
+    }
+    try {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    } catch {
+      // Ignore blocked popup in strict sandboxed iframe
+    }
+  }, []);
+
+  const handleExternalLinkClick = useCallback(
+    (e: MouseEvent<HTMLAnchorElement>, rawUrl: string | undefined) => {
+      const url = safeHttpsUrl(rawUrl);
+      if (!url) {
+        e.preventDefault();
+        return;
+      }
+      const app = appRef.current;
+      if (app && typeof app.openLink === 'function') {
+        e.preventDefault();
+        void openExternalUrl(url);
+      }
+    },
+    [openExternalUrl],
+  );
+
+  const latestUpdateVersion = status?.pluginUpdate?.latestVersion ?? null;
+  useEffect(() => {
+    setShowReleaseNotes(false);
+  }, [latestUpdateVersion]);
+
   const isRunning = status?.state === 'running';
   const isTransitioning = status?.state === 'starting' || status?.state === 'stopping';
   const pill = statusPillMeta(status, errorMsg);
@@ -443,6 +613,36 @@ export function PanelApp() {
     [currentDefaultModel],
   );
   const isCustomDefaultModel = matchedCatalogModel === null;
+
+  const pluginUpdate = status?.pluginUpdate ?? null;
+  const updateChannel: UpdateChannel = pluginUpdate?.channel ?? 'stable';
+  const autoCheckUpdates = pluginUpdate?.autoCheck ?? true;
+  const autoInstallUpdates = pluginUpdate?.autoInstall ?? false;
+  const isCheckingUpdate =
+    busyAction === 'check-update' || pluginUpdate?.state === 'checking';
+  const isInstallingUpdate =
+    busyAction === 'install-update' || pluginUpdate?.state === 'installing';
+  const updateControlsDisabled =
+    !status || busyAction !== null || isCheckingUpdate || isInstallingUpdate;
+  const canInstallAvailable = Boolean(
+    pluginUpdate?.state === 'available' &&
+      pluginUpdate.canInstall &&
+      pluginUpdate.latestVersion,
+  );
+  const safeReleaseUrl = safeHttpsUrl(pluginUpdate?.releaseUrl);
+  const releaseNotesText = pluginUpdate?.releaseNotes?.trim() || '';
+  const effectiveStripState = isInstallingUpdate
+    ? 'installing'
+    : (pluginUpdate?.state ?? 'idle');
+  const showUpdateStrip = Boolean(
+    pluginUpdate &&
+      (effectiveStripState === 'available' ||
+        effectiveStripState === 'current' ||
+        effectiveStripState === 'installed' ||
+        effectiveStripState === 'installing' ||
+        effectiveStripState === 'rate_limited' ||
+        effectiveStripState === 'error'),
+  );
 
   return (
     <div className="mc-shell">
@@ -865,6 +1065,363 @@ export function PanelApp() {
           </section>
         </div>
       </div>
+
+      {/* About & Auto-Update section */}
+      <section
+        className="mc-about-section"
+        aria-labelledby="mc-about-heading"
+        data-testid="about-section"
+      >
+        <h2 id="mc-about-heading" className="mc-section-heading">
+          关于与更新
+        </h2>
+        <div className="mc-about-card">
+          {/* Row 1: Product + Version + Check/Install Action */}
+          <div className="mc-about-row mc-about-row--header">
+            <div className="mc-about-identity">
+              <span className="mc-about-product">Mobile Connect</span>
+              <a
+                href={PLUGIN_GITHUB_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="mc-icon-link"
+                aria-label="在 GitHub 上查看 Mobile Connect 仓库"
+                title={PLUGIN_GITHUB_URL}
+                onClick={(e) => handleExternalLinkClick(e, PLUGIN_GITHUB_URL)}
+                data-testid="about-github-link"
+              >
+                <svg
+                  viewBox="0 0 16 16"
+                  width="14"
+                  height="14"
+                  aria-hidden="true"
+                >
+                  <path
+                    d="M6.5 3.5H4a1.5 1.5 0 0 0-1.5 1.5v7A1.5 1.5 0 0 0 4 13.5h7a1.5 1.5 0 0 0 1.5-1.5V9.5M9.5 2.5h4v4M13.25 2.75L7.5 8.5"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.45"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+              </a>
+              <span className="mc-version-pill" data-testid="about-version-pill">
+                v{status?.version ?? '0.6.0'}
+              </span>
+            </div>
+
+            <div className="mc-about-actions">
+              {canInstallAvailable && pluginUpdate?.latestVersion ? (
+                <>
+                  <button
+                    type="button"
+                    className="mc-btn-pill mc-btn-pill--primary"
+                    disabled={updateControlsDisabled}
+                    onClick={() =>
+                      void runAction('install-update', MCP_TOOLS.INSTALL_PLUGIN_UPDATE, {})
+                    }
+                    data-testid="install-update-btn"
+                  >
+                    {isInstallingUpdate && (
+                      <svg
+                        className="mc-refresh-icon mc-spin"
+                        viewBox="0 0 16 16"
+                        width="13.5"
+                        height="13.5"
+                        aria-hidden="true"
+                      >
+                        <path
+                          d="M13.5 8a5.5 5.5 0 1 1-1.45-3.72M13.5 2.75v2.75h-2.75"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="1.6"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
+                      </svg>
+                    )}
+                    <span>
+                      {isInstallingUpdate
+                        ? '安装中…'
+                        : `安装 v${pluginUpdate.latestVersion}`}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="mc-btn-pill mc-btn-pill--secondary mc-btn-pill--compact"
+                    disabled={updateControlsDisabled}
+                    onClick={() =>
+                      void runAction('check-update', MCP_TOOLS.CHECK_PLUGIN_UPDATE, {})
+                    }
+                    data-testid="check-update-btn"
+                  >
+                    <svg
+                      className={`mc-refresh-icon${isCheckingUpdate ? ' mc-spin' : ''}`}
+                      viewBox="0 0 16 16"
+                      width="13.5"
+                      height="13.5"
+                      aria-hidden="true"
+                    >
+                      <path
+                        d="M13.5 8a5.5 5.5 0 1 1-1.45-3.72M13.5 2.75v2.75h-2.75"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.6"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    </svg>
+                    <span>{isCheckingUpdate ? '检查中…' : '检查更新'}</span>
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className="mc-btn-pill mc-btn-pill--secondary"
+                  disabled={updateControlsDisabled}
+                  onClick={() =>
+                    void runAction('check-update', MCP_TOOLS.CHECK_PLUGIN_UPDATE, {})
+                  }
+                  data-testid="check-update-btn"
+                >
+                  <svg
+                    className={`mc-refresh-icon${isCheckingUpdate || isInstallingUpdate ? ' mc-spin' : ''}`}
+                    viewBox="0 0 16 16"
+                    width="13.5"
+                    height="13.5"
+                    aria-hidden="true"
+                  >
+                    <path
+                      d="M13.5 8a5.5 5.5 0 1 1-1.45-3.72M13.5 2.75v2.75h-2.75"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.6"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                  <span>
+                    {isInstallingUpdate
+                      ? '安装中…'
+                      : isCheckingUpdate
+                        ? '检查中…'
+                        : '检查更新'}
+                  </span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Dynamic Update Status Strip */}
+          {showUpdateStrip && pluginUpdate && (
+            <div
+              className={`mc-update-strip mc-update-strip--${
+                effectiveStripState === 'rate_limited' ? 'warning' : effectiveStripState
+              }`}
+              role={effectiveStripState === 'error' ? 'alert' : 'status'}
+              data-testid="update-status-strip"
+            >
+              {effectiveStripState === 'available' && (
+                <>
+                  <div className="mc-update-strip-main">
+                    <div className="mc-update-strip-summary">
+                      <span className="mc-update-strip-text">
+                        发现新版本 v{pluginUpdate.latestVersion}
+                      </span>
+                      {pluginUpdate.prerelease && (
+                        <span className="mc-update-beta-tag">Beta</span>
+                      )}
+                    </div>
+                    <div className="mc-update-strip-links">
+                      {releaseNotesText && (
+                        <button
+                          type="button"
+                          className="mc-update-notes-toggle"
+                          aria-expanded={showReleaseNotes}
+                          onClick={() => setShowReleaseNotes((prev) => !prev)}
+                          data-testid="release-notes-toggle"
+                        >
+                          {showReleaseNotes ? '收起更新说明' : '更新说明'}
+                        </button>
+                      )}
+                      {safeReleaseUrl && (
+                        <a
+                          href={safeReleaseUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="mc-update-link"
+                          onClick={(e) => handleExternalLinkClick(e, safeReleaseUrl)}
+                          data-testid="release-notes-link"
+                        >
+                          查看发布说明 ↗
+                        </a>
+                      )}
+                    </div>
+                  </div>
+                  {!pluginUpdate.canInstall && (
+                    <div className="mc-update-strip-note">
+                      该版本暂未包含预构建包，请前往 GitHub Release 手动查看
+                    </div>
+                  )}
+                  {releaseNotesText && showReleaseNotes && (
+                    <div className="mc-release-notes" data-testid="release-notes-body">
+                      {releaseNotesText}
+                    </div>
+                  )}
+                </>
+              )}
+
+              {effectiveStripState === 'current' && (
+                <div className="mc-update-strip-main">
+                  <span className="mc-update-strip-text">
+                    已是最新版本
+                    {pluginUpdate.checkedAt
+                      ? ` · 上次检查 ${formatRelativeTime(pluginUpdate.checkedAt, nowMs)}`
+                      : ''}
+                  </span>
+                </div>
+              )}
+
+              {effectiveStripState === 'installed' && (
+                <div className="mc-update-strip-main">
+                  <span className="mc-update-strip-text">
+                    已热更新至 v
+                    {pluginUpdate.installedVersion ??
+                      pluginUpdate.latestVersion ??
+                      status?.version ??
+                      '0.6.0'}
+                    ，正在等待服务自动重载（若未自动生效可重新打开插件）
+                  </span>
+                </div>
+              )}
+
+              {effectiveStripState === 'installing' && (
+                <div className="mc-update-strip-main">
+                  <span className="mc-update-strip-text">
+                    正在下载更新包并校验 SHA-256，完成后将自动热替换…
+                  </span>
+                </div>
+              )}
+
+              {effectiveStripState === 'rate_limited' && (
+                <div className="mc-update-strip-main">
+                  <span className="mc-update-strip-text">
+                    GitHub API 访问受限，请稍后再试
+                  </span>
+                </div>
+              )}
+
+              {effectiveStripState === 'error' && (
+                <div className="mc-update-strip-main">
+                  <span className="mc-update-strip-text">
+                    {pluginUpdate.lastError || '更新检查失败，请检查网络或代理设置'}
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Row 2: Update Channel */}
+          <div className="mc-about-row">
+            <div className="mc-about-row-text">
+              <label className="mc-about-row-title" htmlFor="mc-update-channel-select">
+                更新通道
+              </label>
+              <span className="mc-about-row-desc">
+                Stable 仅接收正式版本；Beta 可提前体验预发布版本。切回 Stable 不会降级。
+              </span>
+            </div>
+            <div className="mc-pill-select-wrap">
+              <select
+                id="mc-update-channel-select"
+                className="mc-pill-select"
+                value={updateChannel}
+                disabled={updateControlsDisabled}
+                aria-label="选择更新通道"
+                data-testid="update-channel-select"
+                onChange={(e) =>
+                  void runAction('update-channel', MCP_TOOLS.SET_UPDATE_SETTINGS, {
+                    updateChannel: e.target.value as UpdateChannel,
+                  })
+                }
+              >
+                <option value="stable">Stable</option>
+                <option value="beta">Beta</option>
+              </select>
+              <svg
+                className="mc-pill-select-chevron"
+                viewBox="0 0 16 16"
+                width="13"
+                height="13"
+                aria-hidden="true"
+              >
+                <path
+                  d="M4.25 6.25L8 10l3.75-3.75"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.5"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </div>
+          </div>
+
+          {/* Row 3: Automatically check for updates */}
+          <div className="mc-about-row">
+            <div className="mc-about-row-text">
+              <span className="mc-about-row-title">自动检查更新</span>
+              <span className="mc-about-row-desc">
+                每 12 小时自动检查 GitHub Releases 是否有新版本，启动时也会静默核对缓存。
+              </span>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={autoCheckUpdates}
+              aria-label="切换自动检查更新"
+              className="mc-switch"
+              disabled={updateControlsDisabled}
+              onClick={() =>
+                void runAction('auto-check', MCP_TOOLS.SET_UPDATE_SETTINGS, {
+                  autoCheckUpdates: !autoCheckUpdates,
+                })
+              }
+              data-testid="auto-check-switch"
+            >
+              <span className="mc-switch-thumb" />
+            </button>
+          </div>
+
+          {/* Row 4: Auto-install updates when idle */}
+          <div className="mc-about-row">
+            <div className="mc-about-row-text">
+              <span className="mc-about-row-title">空闲时自动安装更新</span>
+              <span className="mc-about-row-desc">
+                默认关闭。仅在无手机活跃连接且所有对话空闲时，自动校验 SHA-256
+                并热安装同大版本更新，无需重启客户端。
+              </span>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={autoInstallUpdates}
+              aria-label="切换空闲时自动安装更新"
+              className="mc-switch"
+              disabled={updateControlsDisabled}
+              onClick={() =>
+                void runAction('auto-install', MCP_TOOLS.SET_UPDATE_SETTINGS, {
+                  autoInstallUpdates: !autoInstallUpdates,
+                })
+              }
+              data-testid="auto-install-switch"
+            >
+              <span className="mc-switch-thumb" />
+            </button>
+          </div>
+        </div>
+      </section>
 
       {/* Concise capability footnote */}
       <footer className="mc-footer">

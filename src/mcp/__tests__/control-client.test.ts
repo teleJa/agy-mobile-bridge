@@ -10,9 +10,11 @@ import {
   DATA_FILES,
   DEFAULT_MODEL_ID,
   DEFAULT_PROJECT_MODE,
+  MCP_TOOLS,
 } from '../../shared/protocol.js';
 import type { BridgeStatus, DefaultProjectMode } from '../../shared/types.js';
 import { createBridgeControlClient, readControlBridgeInfo } from '../control-client.js';
+import { createMobileConnectMcpServer } from '../server.js';
 
 function makeSampleStatus(overrides: Partial<BridgeStatus> = {}): BridgeStatus {
   return {
@@ -72,6 +74,15 @@ function makeSampleStatus(overrides: Partial<BridgeStatus> = {}): BridgeStatus {
     tailscaleError: null,
     loopbackAllowed: false,
     lastError: null,
+    pluginUpdate: {
+      channel: 'stable',
+      autoCheck: true,
+      autoInstall: false,
+      state: 'idle',
+      currentVersion: '0.6.0',
+      canInstall: false,
+      lastError: null,
+    },
     ...overrides,
   };
 }
@@ -143,6 +154,73 @@ describe('MCP control-client', () => {
         }
         if (req.url === CONTROL_ROUTES.STOP && req.method === 'POST') {
           currentStatus = { ...currentStatus, state: 'stopped', transport: null, pairing: null };
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, data: currentStatus }));
+          return;
+        }
+        if (req.url === CONTROL_ROUTES.UPDATE_SETTINGS && req.method === 'POST') {
+          if (
+            body.updateChannel !== undefined &&
+            body.updateChannel !== 'stable' &&
+            body.updateChannel !== 'beta'
+          ) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                ok: false,
+                code: 'INVALID_REQUEST',
+                error: 'Invalid updateChannel',
+              }),
+            );
+            return;
+          }
+          currentStatus = {
+            ...currentStatus,
+            pluginUpdate: {
+              ...currentStatus.pluginUpdate,
+              ...(body.updateChannel === 'stable' || body.updateChannel === 'beta'
+                ? { channel: body.updateChannel }
+                : {}),
+              ...(typeof body.autoCheckUpdates === 'boolean'
+                ? { autoCheck: body.autoCheckUpdates }
+                : {}),
+              ...(typeof body.autoInstallUpdates === 'boolean'
+                ? { autoInstall: body.autoInstallUpdates }
+                : {}),
+            },
+          };
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, data: currentStatus }));
+          return;
+        }
+        if (req.url === CONTROL_ROUTES.UPDATE_CHECK && req.method === 'POST') {
+          currentStatus = {
+            ...currentStatus,
+            pluginUpdate: {
+              ...currentStatus.pluginUpdate,
+              state: 'available',
+              latestVersion: '0.7.0',
+              canInstall: true,
+              checkedAt: '2026-12-11T07:00:00.000Z',
+              lastError: null,
+            },
+          };
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, data: currentStatus }));
+          return;
+        }
+        if (req.url === CONTROL_ROUTES.UPDATE_INSTALL && req.method === 'POST') {
+          currentStatus = {
+            ...currentStatus,
+            pluginUpdate: {
+              ...currentStatus.pluginUpdate,
+              state: 'installed',
+              installedVersion: '0.7.0',
+              installedAt: '2026-12-11T07:01:00.000Z',
+              canInstall: false,
+              lastError: null,
+            },
+          };
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: true, data: currentStatus }));
           return;
@@ -236,10 +314,62 @@ describe('MCP control-client', () => {
       assert.equal(badDm.code, 'INVALID_REQUEST');
     }
 
+    const updSettings = await client.setUpdateSettings({
+      updateChannel: 'beta',
+      autoCheckUpdates: false,
+      autoInstallUpdates: true,
+    });
+    assert.equal(updSettings.ok, true);
+    if (updSettings.ok) {
+      assert.equal(updSettings.data.pluginUpdate.channel, 'beta');
+      assert.equal(updSettings.data.pluginUpdate.autoCheck, false);
+      assert.equal(updSettings.data.pluginUpdate.autoInstall, true);
+    }
+
+    const badUpd = await client.setUpdateSettings({
+      updateChannel: 'nightly' as 'stable',
+    });
+    assert.equal(badUpd.ok, false);
+    if (!badUpd.ok) {
+      assert.equal(badUpd.code, 'INVALID_REQUEST');
+    }
+
+    const checked = await client.checkPluginUpdate();
+    assert.equal(checked.ok, true);
+    if (checked.ok) {
+      assert.equal(checked.data.pluginUpdate.state, 'available');
+      assert.equal(checked.data.pluginUpdate.latestVersion, '0.7.0');
+      assert.equal(checked.data.pluginUpdate.canInstall, true);
+    }
+
+    const installed = await client.installPluginUpdate();
+    assert.equal(installed.ok, true);
+    if (installed.ok) {
+      assert.equal(installed.data.pluginUpdate.state, 'installed');
+      assert.equal(installed.data.pluginUpdate.installedVersion, '0.7.0');
+      assert.equal(installed.data.pluginUpdate.canInstall, false);
+    }
+
     const stopped = await client.stop();
     assert.equal(stopped.ok, true);
     if (stopped.ok) {
       assert.equal(stopped.data.state, 'stopped');
+    }
+  });
+
+  it('registers the 3 plugin self-updater MCP tools as app-only on createMobileConnectMcpServer', () => {
+    const client = createBridgeControlClient({ dataDir: tmpDataDir });
+    const mcp = createMobileConnectMcpServer(client) as unknown as {
+      _registeredTools?: Record<string, { _meta?: { ui?: { visibility?: string[] } } }>;
+    };
+    const tools = mcp._registeredTools ?? {};
+    for (const toolName of [
+      MCP_TOOLS.SET_UPDATE_SETTINGS,
+      MCP_TOOLS.CHECK_PLUGIN_UPDATE,
+      MCP_TOOLS.INSTALL_PLUGIN_UPDATE,
+    ]) {
+      assert.ok(tools[toolName], `Expected MCP tool ${toolName} to be registered`);
+      assert.deepEqual(tools[toolName]?._meta?.ui?.visibility, ['app']);
     }
   });
 });

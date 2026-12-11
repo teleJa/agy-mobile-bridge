@@ -369,6 +369,10 @@ describe('bridge end-to-end: Control API + Mobile HTTP/WS security + pairing + l
       assert.equal(statusBeforeJson.data.pairing, null);
       assert.equal(statusBeforeJson.data.defaultModel, DEFAULT_MODEL_ID);
       assert.equal(statusBeforeJson.data.defaultProjectMode, DEFAULT_PROJECT_MODE);
+      assert.equal(statusBeforeJson.data.pluginUpdate.channel, 'stable');
+      assert.equal(statusBeforeJson.data.pluginUpdate.autoCheck, true);
+      assert.equal(statusBeforeJson.data.pluginUpdate.autoInstall, false);
+      assert.equal(statusBeforeJson.data.pluginUpdate.state, 'idle');
 
       // Start bridge in loopback test mode via Control API.
       const startRes = await rawHttp({

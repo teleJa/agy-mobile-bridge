@@ -32,6 +32,35 @@ export type TransportMode = 'tailscale' | 'loopback';
 
 export type DefaultProjectMode = 'remember_last' | 'none';
 
+export type UpdateChannel = 'stable' | 'beta';
+
+export type PluginUpdateState =
+  | 'idle'
+  | 'checking'
+  | 'current'
+  | 'available'
+  | 'installing'
+  | 'installed'
+  | 'rate_limited'
+  | 'error';
+
+export interface PluginUpdateStatus {
+  channel: UpdateChannel;
+  autoCheck: boolean;
+  autoInstall: boolean;
+  state: PluginUpdateState;
+  currentVersion: string;
+  latestVersion?: string;
+  releaseUrl?: string;
+  releaseNotes?: string;
+  prerelease?: boolean;
+  canInstall: boolean;
+  checkedAt?: string;
+  installedVersion?: string;
+  installedAt?: string;
+  lastError?: string | null;
+}
+
 export interface ModelOption {
   id: string;
   label: string;
@@ -111,6 +140,7 @@ export interface BridgeStatus {
   tailscaleError: string | null;
   loopbackAllowed: boolean;
   lastError: string | null;
+  pluginUpdate: PluginUpdateStatus;
 }
 
 // ---------------------------------------------------------------------------
@@ -302,6 +332,12 @@ export interface ControlRevokeDeviceRequest {
   all?: boolean;
 }
 
+export interface ControlSetUpdateSettingsRequest {
+  updateChannel?: UpdateChannel;
+  autoCheckUpdates?: boolean;
+  autoInstallUpdates?: boolean;
+}
+
 export type ControlApiRequest =
   | { action: 'status' }
   | { action: 'start'; params?: ControlStartRequest }
@@ -310,7 +346,10 @@ export type ControlApiRequest =
   | { action: 'set_read_only'; params: ControlSetReadOnlyRequest }
   | { action: 'set_auto_start'; params: ControlSetAutoStartRequest }
   | { action: 'set_default_model'; params: ControlSetDefaultModelRequest }
-  | { action: 'revoke_device'; params: ControlRevokeDeviceRequest };
+  | { action: 'revoke_device'; params: ControlRevokeDeviceRequest }
+  | { action: 'set_update_settings'; params: ControlSetUpdateSettingsRequest }
+  | { action: 'update_check' }
+  | { action: 'update_install' };
 
 export type ControlApiResponse<T = BridgeStatus> =
   | { ok: true; data: T }

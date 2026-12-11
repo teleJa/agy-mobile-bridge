@@ -6,6 +6,8 @@
 
 export const PLUGIN_NAME = 'agy-mobile-bridge';
 export const PLUGIN_DISPLAY_NAME = 'Mobile Connect';
+export const PLUGIN_GITHUB_REPO = 'teleJa/agy-mobile-bridge';
+export const PLUGIN_GITHUB_URL = 'https://github.com/teleJa/agy-mobile-bridge';
 export const SIDECAR_ID = 'agy-mobile-bridge/bridge';
 export const MCP_SERVER_KEY = 'mobile';
 export const MCP_SERVER_FULL_NAME = `${PLUGIN_NAME}_${MCP_SERVER_KEY}`;
@@ -24,6 +26,9 @@ export const MCP_TOOLS = {
   SET_AUTO_START: 'mobile_connect_set_auto_start',
   SET_DEFAULT_MODEL: 'mobile_connect_set_default_model',
   REVOKE_DEVICE: 'mobile_connect_revoke_device',
+  SET_UPDATE_SETTINGS: 'mobile_bridge_set_update_settings',
+  CHECK_PLUGIN_UPDATE: 'mobile_bridge_check_plugin_update',
+  INSTALL_PLUGIN_UPDATE: 'mobile_bridge_install_plugin_update',
 } as const;
 
 // ---------------------------------------------------------------------------
@@ -53,6 +58,7 @@ export const DATA_FILES = {
   SETTINGS: 'settings.json',
   AUDIT_LOG: 'audit.jsonl',
   UPDATES_DIR: 'updates',
+  PLUGIN_UPDATE_STATE: 'plugin-update-state.json',
 } as const;
 
 // ---------------------------------------------------------------------------
@@ -72,6 +78,9 @@ export const CONTROL_ROUTES = {
   SET_DEFAULT_MODEL: '/control/settings/default-model',
   REVOKE_DEVICE: '/control/devices/revoke',
   DEVICES: '/control/devices',
+  UPDATE_SETTINGS: '/control/update-settings',
+  UPDATE_CHECK: '/control/update-check',
+  UPDATE_INSTALL: '/control/update-install',
 } as const;
 
 // ---------------------------------------------------------------------------

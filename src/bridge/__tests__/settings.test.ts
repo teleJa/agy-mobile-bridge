@@ -16,10 +16,12 @@ import type { TransportProvider, TransportStartOptions } from '../transport.js';
 import {
   MAX_MODEL_ID_LENGTH,
   parseSettingsUpdate,
+  parseUpdateSettings,
   SettingsValidationError,
   validateDefaultProjectMode,
   validateHttpsPort,
   validateModelId,
+  validateUpdateChannel,
 } from '../settings.js';
 
 function createMinimalBackend(): SessionBackend {
@@ -183,6 +185,9 @@ describe('bridge settings validation & persistence', () => {
         autoStart: false,
         defaultModel: 'gemini-4-neon-xhigh',
         defaultProjectMode: 'none',
+        updateChannel: 'stable',
+        autoCheckUpdates: true,
+        autoInstallUpdates: false,
       });
 
       // Rejects invalid inputs cleanly with SettingsValidationError.
@@ -547,6 +552,78 @@ describe('bridge settings validation & persistence', () => {
       assert.equal((await c2.getStatus()).state, 'running');
       assert.equal((await c2.getStatus()).transport?.httpsPort, 9443);
 
+      await c2.dispose();
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('validates and persists plugin update settings (updateChannel, autoCheckUpdates, autoInstallUpdates)', async () => {
+    assert.equal(validateUpdateChannel('stable'), 'stable');
+    assert.equal(validateUpdateChannel('beta'), 'beta');
+    for (const bad of ['nightly', 'alpha', '', null, undefined, 123, {}]) {
+      assert.equal(validateUpdateChannel(bad), null);
+    }
+
+    assert.equal(parseUpdateSettings({}).ok, false);
+    assert.equal(parseUpdateSettings({ updateChannel: 'canary' }).ok, false);
+    assert.equal(parseUpdateSettings({ autoCheckUpdates: 'true' }).ok, false);
+    assert.equal(parseUpdateSettings({ autoInstallUpdates: 1 }).ok, false);
+    assert.deepEqual(
+      parseUpdateSettings({
+        updateChannel: 'beta',
+        autoCheckUpdates: false,
+        autoInstallUpdates: true,
+      }),
+      {
+        ok: true,
+        data: {
+          updateChannel: 'beta',
+          autoCheckUpdates: false,
+          autoInstallUpdates: true,
+        },
+      },
+    );
+
+    const dataDir = mkdtempSync(join(tmpdir(), 'agy-update-settings-test-'));
+    try {
+      const c1 = new BridgeController({
+        dataDir,
+        backend: createMinimalBackend(),
+        detectTailscaleFn: mockDetectTailscale,
+      });
+
+      const initial = await c1.getStatus();
+      assert.equal(initial.pluginUpdate.channel, 'stable');
+      assert.equal(initial.pluginUpdate.autoCheck, true);
+      assert.equal(initial.pluginUpdate.autoInstall, false);
+
+      const updated = await c1.setUpdateSettings({
+        updateChannel: 'beta',
+        autoCheckUpdates: false,
+        autoInstallUpdates: true,
+      });
+      assert.equal(updated.pluginUpdate.channel, 'beta');
+      assert.equal(updated.pluginUpdate.autoCheck, false);
+      assert.equal(updated.pluginUpdate.autoInstall, true);
+
+      await assert.rejects(
+        () => c1.setUpdateSettings({ updateChannel: 'nightly' as 'stable' }),
+        SettingsValidationError,
+      );
+
+      await c1.dispose();
+
+      // Reload in fresh BridgeController
+      const c2 = new BridgeController({
+        dataDir,
+        backend: createMinimalBackend(),
+        detectTailscaleFn: mockDetectTailscale,
+      });
+      const reloaded = await c2.getStatus();
+      assert.equal(reloaded.pluginUpdate.channel, 'beta');
+      assert.equal(reloaded.pluginUpdate.autoCheck, false);
+      assert.equal(reloaded.pluginUpdate.autoInstall, true);
       await c2.dispose();
     } finally {
       rmSync(dataDir, { recursive: true, force: true });

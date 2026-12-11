@@ -14,6 +14,7 @@ import type {
   ControlBridgeInfo,
   ControlRevokeDeviceRequest,
   ControlSetDefaultModelRequest,
+  ControlSetUpdateSettingsRequest,
   ControlStartRequest,
   ControlStopRequest,
   DeviceRecord,
@@ -21,6 +22,8 @@ import type {
 
 const DEFAULT_TIMEOUT_MS = 12_000;
 const START_TIMEOUT_MS = 20_000;
+const UPDATE_CHECK_TIMEOUT_MS = 30_000;
+const UPDATE_INSTALL_TIMEOUT_MS = 180_000;
 
 /**
  * Shared plugin data directory resolution rule agreed between Sidecar & MCP Server.
@@ -210,6 +213,9 @@ export interface BridgeControlClient {
   setDefaultModel(params: ControlSetDefaultModelRequest): Promise<ControlApiResponse<BridgeStatus>>;
   revokeDevice(params: ControlRevokeDeviceRequest): Promise<ControlApiResponse<BridgeStatus>>;
   listDevices(): Promise<ControlApiResponse<DeviceRecord[]>>;
+  setUpdateSettings(params: ControlSetUpdateSettingsRequest): Promise<ControlApiResponse<BridgeStatus>>;
+  checkPluginUpdate(): Promise<ControlApiResponse<BridgeStatus>>;
+  installPluginUpdate(): Promise<ControlApiResponse<BridgeStatus>>;
 }
 
 export function createBridgeControlClient(options?: {
@@ -245,5 +251,11 @@ export function createBridgeControlClient(options?: {
     revokeDevice: (params: ControlRevokeDeviceRequest) =>
       invoke<BridgeStatus>('POST', CONTROL_ROUTES.REVOKE_DEVICE, params),
     listDevices: () => invoke<DeviceRecord[]>('GET', CONTROL_ROUTES.DEVICES),
+    setUpdateSettings: (params: ControlSetUpdateSettingsRequest) =>
+      invoke<BridgeStatus>('POST', CONTROL_ROUTES.UPDATE_SETTINGS, params),
+    checkPluginUpdate: () =>
+      invoke<BridgeStatus>('POST', CONTROL_ROUTES.UPDATE_CHECK, {}, UPDATE_CHECK_TIMEOUT_MS),
+    installPluginUpdate: () =>
+      invoke<BridgeStatus>('POST', CONTROL_ROUTES.UPDATE_INSTALL, {}, UPDATE_INSTALL_TIMEOUT_MS),
   };
 }

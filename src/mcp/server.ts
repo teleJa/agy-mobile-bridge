@@ -104,6 +104,14 @@ function formatStatusText(res: ControlApiResponse<BridgeStatus>): string {
         : `- 当前配对码：有效至 ${s.pairing.expiresAt}（请在 Mobile Connect 面板中扫码）`,
     );
   }
+  if (s.pluginUpdate) {
+    const u = s.pluginUpdate;
+    if (u.state === 'available' && u.latestVersion) {
+      lines.push(`- 插件更新：发现新版本 v${u.latestVersion}（通道：${u.channel}）`);
+    } else if (u.state === 'installed' && u.installedVersion) {
+      lines.push(`- 插件更新：已安装 v${u.installedVersion}，重启 Antigravity 后生效`);
+    }
+  }
   if (s.lastError) {
     lines.push(`- 最近错误：${s.lastError}`);
   }
@@ -357,6 +365,69 @@ export function createMobileConnectMcpServer(
     },
     async (args) => {
       const res = await controlClient.revokeDevice(args);
+      return buildAppToolResult(res);
+    },
+  );
+
+  registerAppTool(
+    server,
+    MCP_TOOLS.SET_UPDATE_SETTINGS,
+    {
+      title: 'Configure Plugin Update Settings',
+      description:
+        'Update desktop plugin auto-update channel (stable/beta), auto-check, and idle auto-install preferences.',
+      inputSchema: {
+        updateChannel: z.enum(['stable', 'beta']).optional(),
+        autoCheckUpdates: z.boolean().optional(),
+        autoInstallUpdates: z.boolean().optional(),
+      },
+      _meta: appOnlyMeta,
+    },
+    async (args) => {
+      if (
+        args.updateChannel === undefined &&
+        args.autoCheckUpdates === undefined &&
+        args.autoInstallUpdates === undefined
+      ) {
+        return buildAppToolResult({
+          ok: false,
+          code: 'INVALID_REQUEST',
+          error:
+            'At least one of updateChannel, autoCheckUpdates, or autoInstallUpdates must be provided.',
+        });
+      }
+      const res = await controlClient.setUpdateSettings(args);
+      return buildAppToolResult(res);
+    },
+  );
+
+  registerAppTool(
+    server,
+    MCP_TOOLS.CHECK_PLUGIN_UPDATE,
+    {
+      title: 'Check Plugin Updates',
+      description: 'Check GitHub Releases for a newer desktop plugin package and verify SHA256SUMS.',
+      inputSchema: {},
+      _meta: appOnlyMeta,
+    },
+    async () => {
+      const res = await controlClient.checkPluginUpdate();
+      return buildAppToolResult(res);
+    },
+  );
+
+  registerAppTool(
+    server,
+    MCP_TOOLS.INSTALL_PLUGIN_UPDATE,
+    {
+      title: 'Install Plugin Update',
+      description:
+        'Download, SHA-256 verify, inspect, and atomically swap the desktop plugin package on disk.',
+      inputSchema: {},
+      _meta: appOnlyMeta,
+    },
+    async () => {
+      const res = await controlClient.installPluginUpdate();
       return buildAppToolResult(res);
     },
   );

@@ -1,7 +1,13 @@
 import type {
   ControlSetDefaultModelRequest,
+  ControlSetUpdateSettingsRequest,
   DefaultProjectMode,
+  UpdateChannel,
 } from '../shared/types.js';
+
+export const DEFAULT_UPDATE_CHANNEL: UpdateChannel = 'stable';
+export const DEFAULT_AUTO_CHECK_UPDATES = true;
+export const DEFAULT_AUTO_INSTALL_UPDATES = false;
 
 export interface PersistedSettings {
   version: 1;
@@ -11,6 +17,9 @@ export interface PersistedSettings {
   defaultModel: string;
   defaultProjectMode: DefaultProjectMode;
   httpsPort?: number;
+  updateChannel?: UpdateChannel;
+  autoCheckUpdates?: boolean;
+  autoInstallUpdates?: boolean;
 }
 
 export const MODEL_ID_REGEX = /^[a-zA-Z0-9._:-]+$/;
@@ -52,6 +61,74 @@ export function validateDefaultProjectMode(raw: unknown): DefaultProjectMode | n
     return raw;
   }
   return null;
+}
+
+export function validateUpdateChannel(raw: unknown): UpdateChannel | null {
+  if (raw === 'stable' || raw === 'beta') {
+    return raw;
+  }
+  return null;
+}
+
+export type UpdateSettingsParseResult =
+  | { ok: true; data: ControlSetUpdateSettingsRequest }
+  | { ok: false; error: string };
+
+export function parseUpdateSettings(
+  input: Record<string, unknown>,
+): UpdateSettingsParseResult {
+  const hasChannel =
+    Object.prototype.hasOwnProperty.call(input, 'updateChannel') &&
+    input.updateChannel !== undefined;
+  const hasAutoCheck =
+    Object.prototype.hasOwnProperty.call(input, 'autoCheckUpdates') &&
+    input.autoCheckUpdates !== undefined;
+  const hasAutoInstall =
+    Object.prototype.hasOwnProperty.call(input, 'autoInstallUpdates') &&
+    input.autoInstallUpdates !== undefined;
+
+  if (!hasChannel && !hasAutoCheck && !hasAutoInstall) {
+    return {
+      ok: false,
+      error:
+        'At least one of updateChannel, autoCheckUpdates, or autoInstallUpdates must be provided.',
+    };
+  }
+
+  const data: ControlSetUpdateSettingsRequest = {};
+
+  if (hasChannel) {
+    const validChannel = validateUpdateChannel(input.updateChannel);
+    if (!validChannel) {
+      return {
+        ok: false,
+        error: 'Invalid updateChannel: must be "stable" or "beta".',
+      };
+    }
+    data.updateChannel = validChannel;
+  }
+
+  if (hasAutoCheck) {
+    if (typeof input.autoCheckUpdates !== 'boolean') {
+      return {
+        ok: false,
+        error: 'Invalid autoCheckUpdates: must be a boolean.',
+      };
+    }
+    data.autoCheckUpdates = input.autoCheckUpdates;
+  }
+
+  if (hasAutoInstall) {
+    if (typeof input.autoInstallUpdates !== 'boolean') {
+      return {
+        ok: false,
+        error: 'Invalid autoInstallUpdates: must be a boolean.',
+      };
+    }
+    data.autoInstallUpdates = input.autoInstallUpdates;
+  }
+
+  return { ok: true, data };
 }
 
 export type SettingsUpdateParseResult =

@@ -21,6 +21,7 @@ import type {
   ControlSetAutoStartRequest,
   ControlSetDefaultModelRequest,
   ControlSetReadOnlyRequest,
+  ControlSetUpdateSettingsRequest,
   ControlStartRequest,
   ControlStopRequest,
   DeviceRecord,
@@ -32,6 +33,7 @@ import {
 } from './auth.js';
 import {
   parseSettingsUpdate,
+  parseUpdateSettings,
   SettingsValidationError,
 } from './settings.js';
 
@@ -46,6 +48,9 @@ export interface BridgeControlHandler {
   setDefaultModel(params: ControlSetDefaultModelRequest): Promise<BridgeStatus>;
   revokeDevices(params: ControlRevokeDeviceRequest): Promise<BridgeStatus>;
   listDevices(): DeviceRecord[];
+  setUpdateSettings(params: ControlSetUpdateSettingsRequest): Promise<BridgeStatus>;
+  checkPluginUpdate(): Promise<BridgeStatus>;
+  installPluginUpdate(): Promise<BridgeStatus>;
 }
 
 export interface ControlApiServerOptions {
@@ -452,6 +457,56 @@ export class ControlApiServer {
         return;
       }
       const status = await this.handler.revokeDevices(body);
+      sendControlJson(res, 200, { ok: true, data: status });
+      return;
+    }
+
+    if (method === 'POST' && pathname === CONTROL_ROUTES.UPDATE_SETTINGS) {
+      let body: Record<string, unknown>;
+      try {
+        body = await readControlJsonBody(req);
+      } catch (err) {
+        sendControlJson(res, 400, {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+          code: 'INVALID_REQUEST',
+        });
+        return;
+      }
+      const parsed = parseUpdateSettings(body);
+      if (!parsed.ok) {
+        sendControlJson(res, 400, {
+          ok: false,
+          error: parsed.error,
+          code: 'INVALID_REQUEST',
+        });
+        return;
+      }
+      try {
+        const status = await this.handler.setUpdateSettings(parsed.data);
+        sendControlJson(res, 200, { ok: true, data: status });
+      } catch (err) {
+        if (err instanceof SettingsValidationError) {
+          sendControlJson(res, 400, {
+            ok: false,
+            error: err.message,
+            code: 'INVALID_REQUEST',
+          });
+          return;
+        }
+        throw err;
+      }
+      return;
+    }
+
+    if (method === 'POST' && pathname === CONTROL_ROUTES.UPDATE_CHECK) {
+      const status = await this.handler.checkPluginUpdate();
+      sendControlJson(res, 200, { ok: true, data: status });
+      return;
+    }
+
+    if (method === 'POST' && pathname === CONTROL_ROUTES.UPDATE_INSTALL) {
+      const status = await this.handler.installPluginUpdate();
       sendControlJson(res, 200, { ok: true, data: status });
       return;
     }

@@ -15,6 +15,7 @@ import type {
   BridgeStatus,
   ControlRevokeDeviceRequest,
   ControlSetDefaultModelRequest,
+  ControlSetUpdateSettingsRequest,
   ControlStartRequest,
   ControlStopRequest,
   DefaultProjectMode,
@@ -23,6 +24,7 @@ import type {
   MobileUpdateSettingsRequest,
   TransportInfo,
   TransportMode,
+  UpdateChannel,
 } from '../shared/types.js';
 import { createDesktopSyncBackend } from './backends/desktop-sync.js';
 import type { SessionBackend } from './backends/types.js';
@@ -38,13 +40,22 @@ import {
 } from './control-api.js';
 import { MobileHttpServer } from './http-server.js';
 import {
+  DEFAULT_AUTO_CHECK_UPDATES,
+  DEFAULT_AUTO_INSTALL_UPDATES,
+  DEFAULT_UPDATE_CHANNEL,
   parseSettingsUpdate,
+  parseUpdateSettings,
   SettingsValidationError,
   validateDefaultProjectMode,
   validateHttpsPort,
   validateModelId,
+  validateUpdateChannel,
   type PersistedSettings,
 } from './settings.js';
+import {
+  PluginUpdateManager,
+  type HttpFetcher,
+} from './plugin-updater.js';
 import {
   detectTailscale,
   isLoopbackTransportAllowed,
@@ -77,6 +88,10 @@ export interface BridgeControllerOptions {
   heartbeatIntervalMs?: number;
   detectTailscaleFn?: () => Promise<TailscaleDetectResult>;
   createTransportFn?: (mode: TransportMode) => TransportProvider;
+  pluginUpdater?: PluginUpdateManager;
+  pluginDir?: string;
+  pluginUpdateFetcher?: HttpFetcher;
+  disableAutoUpdateScheduler?: boolean;
 }
 
 export class BridgeController implements BridgeControlHandler {
@@ -92,9 +107,11 @@ export class BridgeController implements BridgeControlHandler {
   private readonly heartbeatIntervalMs?: number;
   private readonly detectTailscaleFn: () => Promise<TailscaleDetectResult>;
   private readonly createTransportFn: (mode: TransportMode) => TransportProvider;
+  private readonly disableAutoUpdateScheduler: boolean;
 
   readonly audit: AuditLogger;
   readonly auth: AuthManager;
+  readonly pluginUpdater: PluginUpdateManager;
 
   private state: BridgeState = 'stopped';
   private startedAt: string | null = null;
@@ -104,6 +121,9 @@ export class BridgeController implements BridgeControlHandler {
   private defaultModel: string = DEFAULT_MODEL_ID;
   private defaultProjectMode: DefaultProjectMode = DEFAULT_PROJECT_MODE;
   private httpsPort: number | undefined = undefined;
+  private updateChannel: UpdateChannel = DEFAULT_UPDATE_CHANNEL;
+  private autoCheckUpdates: boolean = DEFAULT_AUTO_CHECK_UPDATES;
+  private autoInstallUpdates: boolean = DEFAULT_AUTO_INSTALL_UPDATES;
   private lastError: string | null = null;
 
   private httpServer: MobileHttpServer | null = null;
@@ -132,6 +152,8 @@ export class BridgeController implements BridgeControlHandler {
           ? new LoopbackTestTransport(this.env)
           : new TailscaleServeTransport());
 
+    this.disableAutoUpdateScheduler = Boolean(options.disableAutoUpdateScheduler);
+
     this.audit = new AuditLogger(this.dataDir, { now: this.now });
     this.auth = new AuthManager({
       dataDir: this.dataDir,
@@ -139,6 +161,57 @@ export class BridgeController implements BridgeControlHandler {
       audit: this.audit,
     });
     this.loadSettings();
+    this.pluginUpdater =
+      options.pluginUpdater ??
+      new PluginUpdateManager({
+        dataDir: this.dataDir,
+        currentVersion: this.version,
+        channel: this.updateChannel,
+        autoCheck: this.autoCheckUpdates,
+        autoInstall: this.autoInstallUpdates,
+        pluginDir: options.pluginDir,
+        env: this.env,
+        now: this.now,
+        audit: this.audit,
+        fetcher: options.pluginUpdateFetcher,
+        isIdleFn: () => this.isIdleForAutoUpdate(),
+      });
+  }
+
+  startPluginUpdateScheduler(): void {
+    if (this.disableAutoUpdateScheduler) {
+      return;
+    }
+    this.pluginUpdater.startScheduler();
+  }
+
+  private async isIdleForAutoUpdate(): Promise<boolean> {
+    if (this.state === 'starting' || this.state === 'stopping') {
+      return false;
+    }
+    if ((this.httpServer?.getActiveWsCount() ?? 0) > 0) {
+      return false;
+    }
+    if (!this.listDevices().every((d) => !d.connected)) {
+      return false;
+    }
+    try {
+      const result = await this.backend.listConversations({ pageSize: 20 });
+      for (const conv of result.conversations) {
+        const rs = String(conv.runState ?? '').toUpperCase();
+        if (
+          rs === 'RUN_STATE_RUNNING' ||
+          rs === 'RUN_STATE_CANCELLING' ||
+          rs === 'RUNNING' ||
+          rs === 'CANCELLING'
+        ) {
+          return false;
+        }
+      }
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private loadSettings(): void {
@@ -168,6 +241,16 @@ export class BridgeController implements BridgeControlHandler {
       if (validHttpsPort !== null) {
         this.httpsPort = validHttpsPort;
       }
+      const validUpdateChannel = validateUpdateChannel(parsed.updateChannel);
+      if (validUpdateChannel) {
+        this.updateChannel = validUpdateChannel;
+      }
+      if (typeof parsed.autoCheckUpdates === 'boolean') {
+        this.autoCheckUpdates = parsed.autoCheckUpdates;
+      }
+      if (typeof parsed.autoInstallUpdates === 'boolean') {
+        this.autoInstallUpdates = parsed.autoInstallUpdates;
+      }
     } catch {
       // Fall back to defaults if corrupted.
     }
@@ -182,6 +265,9 @@ export class BridgeController implements BridgeControlHandler {
       defaultModel: this.defaultModel,
       defaultProjectMode: this.defaultProjectMode,
       ...(this.httpsPort !== undefined ? { httpsPort: this.httpsPort } : {}),
+      updateChannel: this.updateChannel,
+      autoCheckUpdates: this.autoCheckUpdates,
+      autoInstallUpdates: this.autoInstallUpdates,
     };
     atomicWritePrivateFile(this.settingsPath, JSON.stringify(payload, null, 2));
   }
@@ -256,6 +342,7 @@ export class BridgeController implements BridgeControlHandler {
       tailscaleError: ts.error,
       loopbackAllowed: isLoopbackTransportAllowed(this.env),
       lastError: this.lastError,
+      pluginUpdate: this.pluginUpdater.getStatus(),
     };
   }
 
@@ -581,7 +668,44 @@ export class BridgeController implements BridgeControlHandler {
     });
   }
 
+  async setUpdateSettings(params: ControlSetUpdateSettingsRequest): Promise<BridgeStatus> {
+    const parsed = parseUpdateSettings(params as Record<string, unknown>);
+    if (!parsed.ok) {
+      throw new SettingsValidationError(parsed.error);
+    }
+    return this.runSerialized(async () => {
+      if (parsed.data.updateChannel !== undefined) {
+        this.updateChannel = parsed.data.updateChannel;
+      }
+      if (parsed.data.autoCheckUpdates !== undefined) {
+        this.autoCheckUpdates = parsed.data.autoCheckUpdates;
+      }
+      if (parsed.data.autoInstallUpdates !== undefined) {
+        this.autoInstallUpdates = parsed.data.autoInstallUpdates;
+      }
+      this.saveSettings();
+      this.pluginUpdater.updateSettings(parsed.data);
+      this.audit.log('plugin_update_settings_changed', {
+        updateChannel: this.updateChannel,
+        autoCheckUpdates: this.autoCheckUpdates,
+        autoInstallUpdates: this.autoInstallUpdates,
+      });
+      return this.buildStatusSnapshot(await this.getTailscaleDetection(false));
+    });
+  }
+
+  async checkPluginUpdate(): Promise<BridgeStatus> {
+    await this.pluginUpdater.check();
+    return this.buildStatusSnapshot(await this.getTailscaleDetection(false));
+  }
+
+  async installPluginUpdate(): Promise<BridgeStatus> {
+    await this.pluginUpdater.install();
+    return this.buildStatusSnapshot(await this.getTailscaleDetection(false));
+  }
+
   async dispose(): Promise<void> {
+    this.pluginUpdater.dispose();
     // Graceful shutdown (SIGINT/SIGTERM) stops the live transport WITHOUT clearing persisted autoStart.
     await this.runSerialized(async () => {
       await this.stopInternal({ revokeAll: false });
@@ -626,6 +750,7 @@ export async function runBridgeSidecar(): Promise<void> {
   });
 
   const controlInfo = await controlApi.start();
+  controller.startPluginUpdateScheduler();
   if (controller.isAutoStartEnabled()) {
     console.error(
       `[${SIDECAR_ID}] sidecar booted with autoStart=true (pid=${controlInfo.pid}, controlPort=${controlInfo.port}, dataDir=${dataDir}); resuming Tailscale bridge in background...`,
