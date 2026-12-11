@@ -5,7 +5,7 @@ English | [简体中文](./README.zh-CN.md)
 [![CI](https://github.com/teleJa/agy-mobile-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/teleJa/agy-mobile-bridge/actions/workflows/ci.yml)
 [![Release APK](https://github.com/teleJa/agy-mobile-bridge/actions/workflows/release-apk.yml/badge.svg)](https://github.com/teleJa/agy-mobile-bridge/actions/workflows/release-apk.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-[![Version](https://img.shields.io/badge/version-v0.5.0-brightgreen.svg)](https://github.com/teleJa/agy-mobile-bridge/releases)
+[![Version](https://img.shields.io/badge/version-v0.6.0-brightgreen.svg)](https://github.com/teleJa/agy-mobile-bridge/releases)
 
 **Antigravity Mobile Connect (`agy-mobile-bridge`)** is an open-source, self-hosted mobile remote-control bridge for **Google Antigravity (Antigravity 2.0)**. Built on the official **Antigravity Plugin Sidecar + MCP App** standard and paired with a native **Android client embedding Go `tsnet`**, it lets you scan a one-time QR code on your desktop to stream live conversations, thinking/tool steps, artifacts, and read-only Git diffs from your phone — with **zero cloud relay**, **zero public internet exposure**, **zero CDP / Electron patching**, and **zero Android VPN slot conflict** (no external phone Tailscale VPN app or Google Play Services required; iOS and other mobile browsers work via the Tailnet Mobile PWA).
 
@@ -58,9 +58,9 @@ Antigravity Mobile Connect uses the official **Antigravity Plugin Sidecar + MCP 
 | Area | Capabilities |
 | ---- | ------------ |
 | **Desktop Control Panel** | Official MCP App embedded in **Plugins → Mobile Connect** (full-page) and conversation side pane (`+` menu). One-click Start/Stop, QR regeneration, **persisted Default Model selector** (live-synced to mobile over WebSocket), Read-Only Monitor Mode toggle, and instant per-device or global session revocation. |
-| **Zero-VPN Android App** | Native Kotlin + Material 3 DayNight + WebView client (`work.tbruce.agymobile`) embedding Go `tsnet` (`libagytsnet.so`). Connects directly to your Tailnet without occupying Android's system VPN slot or requiring Google Play Services, and supports **Multi-Desktop Switching** with a saved desktop list, custom aliases, reachability pre-probing, and a 1-tap top-bar switcher. |
-| **Zero-Modal Mobile ChatUI** | Responsive ChatGPT/Claude-style mobile workspace (Android WebView or any Tailnet mobile browser): lands directly on a **zero-modal New Chat canvas** with project & model composer pills and starter cards, switches sessions via a **slide-over History Drawer**, and opens Artifacts & read-only `git diff` in an on-demand **Workspace Sheet**. |
-| **Live Desktop Sync** | Start new conversations with your synced default or per-chat model, send follow-up instructions via `agentapi send-message`, stream incremental `transcript.jsonl` thinking/tool steps over WebSocket, preview Markdown/image artifacts, and inspect read-only `git diff` snapshots. |
+| **Zero-VPN Android App** | Native Kotlin + Material 3 DayNight + WebView client (`work.tbruce.agymobile`) embedding Go `tsnet` (`libagytsnet.so`). Connects directly to your Tailnet without occupying Android's system VPN slot or requiring Google Play Services, supports **Multi-Desktop Switching** (saved desktop list, custom aliases, reachability pre-probing, 1-tap top-bar switcher), and provides native WebView gallery & camera image picking. |
+| **Zero-Modal Mobile ChatUI** | Responsive ChatGPT/Claude-style mobile workspace (Android WebView or any Tailnet mobile browser): lands directly on a **zero-modal New Chat canvas** with project & model composer pills and starter cards, supports **Mobile Image Upload** (1–4 images from gallery, camera, or clipboard paste with client-side resize and tap-to-zoom lightbox), switches sessions via a **slide-over History Drawer**, and opens Artifacts & read-only `git diff` in an on-demand **Workspace Sheet**. |
+| **Live Desktop Sync** | Start new conversations with your synced default or per-chat model, send follow-up instructions and **uploaded image attachments** (saved under desktop `.user_uploaded/` for Agent inspection via `read_file`) via `agentapi send-message`, stream incremental `transcript.jsonl` thinking/tool steps over WebSocket, preview Markdown/image artifacts, and inspect read-only `git diff` snapshots. |
 | **In-App Auto-Update** | Checks [GitHub Releases](https://github.com/teleJa/agy-mobile-bridge/releases) directly over HTTPS (no `tsnet` login or paired desktop required), verifies the **Ed25519-signed `latest.json` manifest** + `SHA-256` + **APK signing-certificate pinning**, and installs via Android `PackageInstaller`. Optional self-hosted desktop bridge updates over `tsnet` remain supported as a fallback. |
 | **Defense-in-Depth Security** | Default-off bridge, single-use 256-bit CSPRNG `#fragment` QR codes (180s TTL, 5-fail auto-burn), `HttpOnly; Secure; SameSite=Strict` cookies + in-memory `x-csrf-token`, strict `Host`/`Origin`/CSP checks, `0600` atomic storage, and sanitized `audit.jsonl`. See [SECURITY.md](./SECURITY.md). |
 
@@ -177,8 +177,8 @@ REMOTE_HOST=user@<remote-host> ./android/scripts/build-remote.sh
 ```bash
 ./android/scripts/build-local.sh \
   --persistent-signing \
-  --version-code 5 \
-  --version-name 0.5.0 \
+  --version-code 9 \
+  --version-name 0.6.0 \
   --notes "Custom local build" \
   --publish
 ```
@@ -193,7 +193,7 @@ REMOTE_HOST=user@<remote-host> ./android/scripts/build-remote.sh
 
 `agy-mobile-bridge` ships with `DesktopSyncBackend`, which integrates directly with the running Antigravity Desktop App without patching Electron:
 
-- **Supported today**: workspace & conversation listing, creating new conversations, sending follow-up messages (`agentapi send-message`), live step/status streaming (`transcript.jsonl` inode + byte-offset tailing), Markdown & image artifact previews, and read-only project `git diff`.
+- **Supported today**: workspace & conversation listing, creating new conversations, sending follow-up messages and **mobile image uploads** (1–4 images from gallery/camera/paste, resized client-side, saved to desktop `.user_uploaded/` and inspected by the Agent via `read_file`, with tap-to-zoom lightbox preview), live step/status streaming (`transcript.jsonl` inode + byte-offset tailing), Markdown & image artifact previews, and read-only project `git diff`.
 - **Current Desktop RPC boundaries**: Antigravity Desktop's `ConversationService` does not yet expose official RPCs for cancelling an in-flight turn, switching models mid-conversation, or answering interactive `ask_question` cards remotely.
 - **Extensible `SessionBackend` interface**: All backend operations live behind [`SessionBackend`](./src/bridge/backends/types.ts), designed so a future `AcpBackend` (for example, backed by `agy acp`) can unlock full interactive turn control without changing the transport, authentication, or mobile UI layers.
 

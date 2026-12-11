@@ -17,7 +17,7 @@ import { createBridgeControlClient, readControlBridgeInfo } from '../control-cli
 function makeSampleStatus(overrides: Partial<BridgeStatus> = {}): BridgeStatus {
   return {
     state: 'running',
-    version: '0.5.0',
+    version: '0.6.0',
     pid: process.pid,
     startedAt: '2026-12-03T03:00:00Z',
     readOnly: false,
@@ -171,7 +171,7 @@ describe('MCP control-client', () => {
   it('detects stale dead PID in bridge-control.json', () => {
     writeFileSync(
       join(tmpDataDir, DATA_FILES.CONTROL_INFO),
-      JSON.stringify({ pid: 999999, port: 12345, token, startedAt: '', version: '0.5.0' }),
+      JSON.stringify({ pid: 999999, port: 12345, token, startedAt: '', version: '0.6.0' }),
     );
     const info = readControlBridgeInfo(tmpDataDir);
     assert.equal(info.ok, false);
@@ -190,7 +190,7 @@ describe('MCP control-client', () => {
         port: addr.port,
         token,
         startedAt: '2026-12-03T03:00:00Z',
-        version: '0.5.0',
+        version: '0.6.0',
       }),
     );
 
