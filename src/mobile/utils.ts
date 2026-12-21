@@ -1,5 +1,9 @@
 import { DEFAULT_MODEL_ID, MODEL_CATALOG } from '../shared/protocol.js';
-import type { ModelOption } from '../shared/types.js';
+import type {
+  DefaultProjectMode,
+  ModelOption,
+  ProjectSummary,
+} from '../shared/types.js';
 
 export type ThemeMode = 'auto' | 'dark' | 'light';
 
@@ -17,6 +21,65 @@ const MODEL_SHORT_LABELS: Record<string, string> = {
 
 export function isRealProjectId(projectId?: string | null): boolean {
   return Boolean(projectId && projectId.trim() && projectId !== UNASSOCIATED_PROJECT_ID);
+}
+
+export function isValidDraftProjectId(
+  projectId: string,
+  projects: readonly Pick<ProjectSummary, 'id'>[],
+): boolean {
+  if (!isRealProjectId(projectId)) return false;
+  return projects.length === 0 || projects.some((p) => p.id === projectId);
+}
+
+/**
+ * When the user selects a specific project folder in the left HistoryDrawer,
+ * immediately sync the New Chat draft project to match so they do not have to
+ * pick the same folder a second time in the bottom-left composer pill.
+ * Selecting "全部" ('') only widens the history filter and keeps the current draft project.
+ */
+export function resolveDraftProjectAfterFilterChange(
+  filterProjectId: string,
+  currentDraftProjectId: string,
+): string {
+  return isRealProjectId(filterProjectId) ? filterProjectId : currentDraftProjectId;
+}
+
+export interface ResolveNewChatProjectParams {
+  source: 'drawer' | 'header';
+  drawerFilterProjectId: string;
+  currentDraftProjectId: string;
+  lastProjectId: string;
+  defaultProjectMode: DefaultProjectMode;
+  projects: readonly Pick<ProjectSummary, 'id'>[];
+}
+
+export function resolveNewChatDraftProjectId({
+  source,
+  drawerFilterProjectId,
+  currentDraftProjectId,
+  lastProjectId,
+  defaultProjectMode,
+  projects,
+}: ResolveNewChatProjectParams): string {
+  const validDrawer = isValidDraftProjectId(drawerFilterProjectId, projects)
+    ? drawerFilterProjectId
+    : '';
+
+  if (source === 'drawer' && validDrawer) {
+    return validDrawer;
+  }
+
+  if (defaultProjectMode === 'none') {
+    return validDrawer;
+  }
+
+  if (isValidDraftProjectId(lastProjectId, projects)) {
+    return lastProjectId;
+  }
+  if (isValidDraftProjectId(currentDraftProjectId, projects)) {
+    return currentDraftProjectId;
+  }
+  return '';
 }
 
 export function getModelOption(id?: string | null): ModelOption | undefined {

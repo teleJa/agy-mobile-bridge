@@ -44,6 +44,8 @@ import {
   getModelShortLabel,
   isRealProjectId,
   parsePairCodeFromHash,
+  resolveDraftProjectAfterFilterChange,
+  resolveNewChatDraftProjectId,
   type ThemeMode,
 } from './utils.js';
 import { MobileWsClient, type WsConnectionStatus } from './ws.js';
@@ -182,6 +184,9 @@ export function App() {
   // Zero-modal New Chat draft preferences
   const [draftModelOverride, setDraftModelOverride] = useState<string | null>(null);
   const [draftProjectId, setDraftProjectId] = useState<string>(loadLastProjectId);
+  const draftProjectIdRef = useRef(draftProjectId);
+  draftProjectIdRef.current = draftProjectId;
+  const defaultProjectModeRef = useRef<DefaultProjectMode>(DEFAULT_PROJECT_MODE);
   const [optimisticPrompt, setOptimisticPrompt] = useState<OptimisticPromptHint | null>(null);
 
   // Overlays & settings persistence state
@@ -279,6 +284,7 @@ export function App() {
       listAbortRef.current?.abort();
       listAbortRef.current = null;
       drawerFilterProjectIdRef.current = '';
+      defaultProjectModeRef.current = DEFAULT_PROJECT_MODE;
       setDrawerFilterProjectId('');
       setLoadedFilterProjectId(null);
       setConversations([]);
@@ -319,6 +325,7 @@ export function App() {
           ? data.defaultProjectMode
           : DEFAULT_PROJECT_MODE;
 
+      defaultProjectModeRef.current = nextProjectMode;
       setCsrfToken(data.csrfToken);
       setSession({
         device: data.device,
@@ -328,7 +335,9 @@ export function App() {
         defaultProjectMode: nextProjectMode,
         capabilities: data.capabilities,
       });
-      setDraftProjectId(nextProjectMode === 'none' ? '' : loadLastProjectId());
+      const initialDraftProject = nextProjectMode === 'none' ? '' : loadLastProjectId();
+      draftProjectIdRef.current = initialDraftProject;
+      setDraftProjectId(initialDraftProject);
       setDraftModelOverride(null);
       setUnpairedNotice({ kind: null });
       setUnreachableInfo(null);
@@ -456,6 +465,17 @@ export function App() {
     (projectId: string) => {
       drawerFilterProjectIdRef.current = projectId;
       setDrawerFilterProjectId(projectId);
+      const nextDraft = resolveDraftProjectAfterFilterChange(
+        projectId,
+        draftProjectIdRef.current,
+      );
+      if (nextDraft !== draftProjectIdRef.current) {
+        draftProjectIdRef.current = nextDraft;
+        setDraftProjectId(nextDraft);
+      }
+      if (isRealProjectId(projectId) && defaultProjectModeRef.current === 'remember_last') {
+        saveLastProjectId(projectId);
+      }
       void fetchDrawerConversations(projectId);
     },
     [fetchDrawerConversations],
@@ -504,44 +524,54 @@ export function App() {
   // Handle incoming WS events — including live defaultModel & defaultProjectMode sync
   const handleWsEvent = useCallback((evt: WsServerEvent) => {
     switch (evt.type) {
-      case 'hello':
+      case 'hello': {
+        const nextProjectMode: DefaultProjectMode =
+          evt.defaultProjectMode === 'none' || evt.defaultProjectMode === 'remember_last'
+            ? evt.defaultProjectMode
+            : defaultProjectModeRef.current;
+        const prevProjectMode = defaultProjectModeRef.current;
+        defaultProjectModeRef.current = nextProjectMode;
         setSession((prev) =>
           prev
             ? {
                 ...prev,
                 readOnly: evt.readOnly,
                 defaultModel: evt.defaultModel?.trim() || prev.defaultModel,
-                defaultProjectMode:
-                  evt.defaultProjectMode === 'none' || evt.defaultProjectMode === 'remember_last'
-                    ? evt.defaultProjectMode
-                    : prev.defaultProjectMode,
+                defaultProjectMode: nextProjectMode,
                 capabilities: evt.capabilities,
               }
             : prev,
         );
-        if (evt.defaultProjectMode === 'none') {
+        if (nextProjectMode === 'none' && prevProjectMode !== 'none') {
+          draftProjectIdRef.current = '';
           setDraftProjectId('');
         }
         break;
+      }
 
-      case 'bridge_settings':
+      case 'bridge_settings': {
+        const nextProjectMode: DefaultProjectMode =
+          evt.defaultProjectMode === 'none' || evt.defaultProjectMode === 'remember_last'
+            ? evt.defaultProjectMode
+            : defaultProjectModeRef.current;
+        const prevProjectMode = defaultProjectModeRef.current;
+        defaultProjectModeRef.current = nextProjectMode;
         setSession((prev) =>
           prev
             ? {
                 ...prev,
                 readOnly: evt.readOnly,
                 defaultModel: evt.defaultModel?.trim() || prev.defaultModel,
-                defaultProjectMode:
-                  evt.defaultProjectMode === 'none' || evt.defaultProjectMode === 'remember_last'
-                    ? evt.defaultProjectMode
-                    : prev.defaultProjectMode,
+                defaultProjectMode: nextProjectMode,
               }
             : prev,
         );
-        if (evt.defaultProjectMode === 'none') {
+        if (nextProjectMode === 'none' && prevProjectMode !== 'none') {
+          draftProjectIdRef.current = '';
           setDraftProjectId('');
         }
         break;
+      }
 
       case 'transcript_entries': {
         patchSeqRef.current += 1;
@@ -671,20 +701,29 @@ export function App() {
     [navigate],
   );
 
-  const handleStartNewChat = useCallback(() => {
-    setDraftModelOverride(null);
-    setOptimisticPrompt(null);
-    if (session?.defaultProjectMode === 'none') {
-      setDraftProjectId('');
-    } else {
-      const saved = loadLastProjectId();
-      if (saved && projects.some((p) => p.id === saved)) {
-        setDraftProjectId(saved);
+  const handleStartNewChat = useCallback(
+    (source: 'drawer' | 'header' = 'header') => {
+      setDraftModelOverride(null);
+      setOptimisticPrompt(null);
+      const mode = session?.defaultProjectMode ?? DEFAULT_PROJECT_MODE;
+      const nextProjectId = resolveNewChatDraftProjectId({
+        source,
+        drawerFilterProjectId: drawerFilterProjectIdRef.current,
+        currentDraftProjectId: draftProjectIdRef.current,
+        lastProjectId: loadLastProjectId(),
+        defaultProjectMode: mode,
+        projects,
+      });
+      draftProjectIdRef.current = nextProjectId;
+      setDraftProjectId(nextProjectId);
+      if (mode === 'remember_last' && source === 'drawer' && isRealProjectId(nextProjectId)) {
+        saveLastProjectId(nextProjectId);
       }
-    }
-    setOverlay(null);
-    navigate('/');
-  }, [navigate, projects, session?.defaultProjectMode]);
+      setOverlay(null);
+      navigate('/');
+    },
+    [navigate, projects, session?.defaultProjectMode],
+  );
 
   const handleCreatedConversation = useCallback(
     (
@@ -724,6 +763,7 @@ export function App() {
 
   const handleSelectDraftProject = useCallback(
     (projectId: string) => {
+      draftProjectIdRef.current = projectId;
       setDraftProjectId(projectId);
       if (session?.defaultProjectMode === 'remember_last') {
         saveLastProjectId(projectId);
@@ -784,11 +824,14 @@ export function App() {
               }
             : prev,
         );
+        defaultProjectModeRef.current = updated.defaultProjectMode;
         if (updated.defaultProjectMode === 'none') {
+          draftProjectIdRef.current = '';
           setDraftProjectId('');
         } else {
           const saved = loadLastProjectId();
           if (saved && projects.some((p) => p.id === saved)) {
+            draftProjectIdRef.current = saved;
             setDraftProjectId(saved);
           }
         }
@@ -914,7 +957,7 @@ export function App() {
           livePatches={livePatches}
           liveQueue={liveQueue}
           onOpenDrawer={() => openOverlay('drawer')}
-          onStartNewChat={handleStartNewChat}
+          onStartNewChat={() => handleStartNewChat('header')}
           onReconnectWs={() => wsRef.current?.reconnectNow()}
           onSubscribeConversation={handleSubscribeConversation}
           onUpdateSubscriptionCursor={handleUpdateSubscriptionCursor}
@@ -956,7 +999,7 @@ export function App() {
         hasMore={Boolean(nextPageToken)}
         error={listError}
         onClose={() => setOverlay(null)}
-        onNewChat={handleStartNewChat}
+        onNewChat={() => handleStartNewChat('drawer')}
         onOpenConversation={handleOpenConversation}
         onSelectProjectFilter={handleSelectProjectFilter}
         onRefresh={handleRefreshDrawer}
