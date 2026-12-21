@@ -5,6 +5,7 @@ import type {
   UpdateChannel,
 } from '../shared/types.js';
 
+export const DEFAULT_AUTO_START = true;
 export const DEFAULT_UPDATE_CHANNEL: UpdateChannel = 'stable';
 export const DEFAULT_AUTO_CHECK_UPDATES = true;
 export const DEFAULT_AUTO_INSTALL_UPDATES = false;
@@ -13,7 +14,6 @@ export interface PersistedSettings {
   version: 1;
   readOnly: boolean;
   autoStart: boolean;
-  autoStartOptOut?: boolean;
   defaultModel: string;
   defaultProjectMode: DefaultProjectMode;
   httpsPort?: number;

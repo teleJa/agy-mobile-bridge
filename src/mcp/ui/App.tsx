@@ -898,7 +898,7 @@ export function PanelApp() {
               <div className="mc-switch-text">
                 <span className="mc-switch-label">启动 Antigravity 时自动开启服务</span>
                 <span className="mc-switch-desc">
-                  重启 Antigravity 后自动恢复 Tailscale 桥接，手机端可直接重连（手动停止服务将关闭此项）。
+                  打开 Antigravity 时自动开启 Tailscale 桥接并支持断线自愈；手动停止仅本次生效，下次启动仍自动开启。
                 </span>
               </div>
               <button

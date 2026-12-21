@@ -13,6 +13,7 @@ import {
 import type {
   BridgeState,
   BridgeStatus,
+  ControlBridgeInfo,
   ControlRevokeDeviceRequest,
   ControlSetDefaultModelRequest,
   ControlSetUpdateSettingsRequest,
@@ -36,12 +37,14 @@ import {
 } from './auth.js';
 import {
   ControlApiServer,
+  probeControlPeer,
   type BridgeControlHandler,
 } from './control-api.js';
 import { MobileHttpServer } from './http-server.js';
 import {
   DEFAULT_AUTO_CHECK_UPDATES,
   DEFAULT_AUTO_INSTALL_UPDATES,
+  DEFAULT_AUTO_START,
   DEFAULT_UPDATE_CHANNEL,
   parseSettingsUpdate,
   parseUpdateSettings,
@@ -67,6 +70,8 @@ import {
 
 export const BRIDGE_VERSION = '0.8.1';
 const TAILSCALE_DETECT_CACHE_MS = 5_000;
+const DEFAULT_AUTO_RETRY_DELAYS_MS = [3_000, 10_000, 30_000, 60_000] as const;
+const DEFAULT_STANDBY_POLL_INTERVAL_MS = 5_000;
 
 export function resolveBridgeDataDir(
   env: NodeJS.ProcessEnv = process.env,
@@ -92,6 +97,7 @@ export interface BridgeControllerOptions {
   pluginDir?: string;
   pluginUpdateFetcher?: HttpFetcher;
   disableAutoUpdateScheduler?: boolean;
+  autoRetryDelaysMs?: readonly number[];
 }
 
 export class BridgeController implements BridgeControlHandler {
@@ -108,6 +114,7 @@ export class BridgeController implements BridgeControlHandler {
   private readonly detectTailscaleFn: () => Promise<TailscaleDetectResult>;
   private readonly createTransportFn: (mode: TransportMode) => TransportProvider;
   private readonly disableAutoUpdateScheduler: boolean;
+  private readonly autoRetryDelaysMs: readonly number[];
 
   readonly audit: AuditLogger;
   readonly auth: AuthManager;
@@ -116,8 +123,11 @@ export class BridgeController implements BridgeControlHandler {
   private state: BridgeState = 'stopped';
   private startedAt: string | null = null;
   private readOnly = false;
-  private autoStart = false;
-  private autoStartOptOut = false;
+  private autoStart: boolean = DEFAULT_AUTO_START;
+  private manuallyStopped = false;
+  private disposed = false;
+  private autoRetryTimer: NodeJS.Timeout | null = null;
+  private autoRetryAttempt = 0;
   private defaultModel: string = DEFAULT_MODEL_ID;
   private defaultProjectMode: DefaultProjectMode = DEFAULT_PROJECT_MODE;
   private httpsPort: number | undefined = undefined;
@@ -153,6 +163,10 @@ export class BridgeController implements BridgeControlHandler {
           : new TailscaleServeTransport());
 
     this.disableAutoUpdateScheduler = Boolean(options.disableAutoUpdateScheduler);
+    this.autoRetryDelaysMs =
+      options.autoRetryDelaysMs && options.autoRetryDelaysMs.length > 0
+        ? options.autoRetryDelaysMs
+        : DEFAULT_AUTO_RETRY_DELAYS_MS;
 
     this.audit = new AuditLogger(this.dataDir, { now: this.now });
     this.auth = new AuthManager({
@@ -229,9 +243,6 @@ export class BridgeController implements BridgeControlHandler {
       if (typeof parsed.autoStart === 'boolean') {
         this.autoStart = parsed.autoStart;
       }
-      if (typeof parsed.autoStartOptOut === 'boolean') {
-        this.autoStartOptOut = parsed.autoStartOptOut;
-      }
       const validModel = validateModelId(parsed.defaultModel);
       if (validModel) {
         this.defaultModel = validModel;
@@ -264,7 +275,6 @@ export class BridgeController implements BridgeControlHandler {
       version: 1,
       readOnly: this.readOnly,
       autoStart: this.autoStart,
-      ...(this.autoStartOptOut ? { autoStartOptOut: true } : {}),
       defaultModel: this.defaultModel,
       defaultProjectMode: this.defaultProjectMode,
       ...(this.httpsPort !== undefined ? { httpsPort: this.httpsPort } : {}),
@@ -277,6 +287,65 @@ export class BridgeController implements BridgeControlHandler {
 
   isAutoStartEnabled(): boolean {
     return this.autoStart;
+  }
+
+  private clearAutoRetryTimer(): void {
+    if (this.autoRetryTimer) {
+      clearTimeout(this.autoRetryTimer);
+      this.autoRetryTimer = null;
+    }
+  }
+
+  private canAutoRetry(): boolean {
+    return (
+      this.autoStart &&
+      !this.manuallyStopped &&
+      !this.disposed &&
+      this.state !== 'running' &&
+      this.state !== 'starting'
+    );
+  }
+
+  private scheduleAutoRetry(reason: 'boot' | 'transport_exit' | 'retry'): void {
+    if (!this.canAutoRetry() || this.autoRetryTimer !== null) {
+      return;
+    }
+    const idx = Math.min(this.autoRetryAttempt, this.autoRetryDelaysMs.length - 1);
+    const delayMs = Math.max(10, this.autoRetryDelaysMs[idx] ?? 3_000);
+    this.autoRetryAttempt += 1;
+    const timer = setTimeout(() => {
+      this.autoRetryTimer = null;
+      void this.runAutoRetryAttempt();
+    }, delayMs);
+    timer.unref?.();
+    this.autoRetryTimer = timer;
+    console.error(
+      `[${SIDECAR_ID}] scheduled auto-recovery retry #${this.autoRetryAttempt} (${reason}) in ${delayMs}ms`,
+    );
+  }
+
+  private async runAutoRetryAttempt(): Promise<void> {
+    if (!this.canAutoRetry()) {
+      return;
+    }
+    const ts = await this.getTailscaleDetection(true);
+    if (!this.canAutoRetry()) {
+      return;
+    }
+    if (!ts.available) {
+      this.lastError = `等待 Tailscale 就绪后自动恢复桥接：${ts.error ?? 'Tailscale 未连接'}`;
+      this.scheduleAutoRetry('retry');
+      return;
+    }
+    try {
+      await this.start({ mode: 'tailscale' });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (this.state === 'error') {
+        this.lastError = `自动恢复 Tailscale 桥接失败，将在后台继续重试：${message}`;
+      }
+      this.scheduleAutoRetry('retry');
+    }
   }
 
   private getBridgeSettingsSnapshot(): MobileSettingsResponse {
@@ -351,6 +420,9 @@ export class BridgeController implements BridgeControlHandler {
 
   async start(params: ControlStartRequest = {}): Promise<BridgeStatus> {
     return this.runSerialized(async () => {
+      this.manuallyStopped = false;
+      this.clearAutoRetryTimer();
+
       const requestedMode: TransportMode = params.mode ?? 'tailscale';
       const explicitHttpsPort = params.httpsPort;
 
@@ -380,10 +452,6 @@ export class BridgeController implements BridgeControlHandler {
             this.saveSettings();
             this.httpServer?.broadcastBridgeSettings(this.getBridgeSettingsSnapshot());
             this.audit.log('read_only_changed', { readOnly: this.readOnly });
-          }
-          if (requestedMode === 'tailscale' && !this.autoStart && !this.autoStartOptOut) {
-            this.autoStart = true;
-            this.saveSettings();
           }
           return this.buildStatusSnapshot(await this.getTailscaleDetection(false));
         }
@@ -432,13 +500,10 @@ export class BridgeController implements BridgeControlHandler {
         this.state = 'running';
         this.startedAt = new Date(this.now()).toISOString();
         this.lastError = null;
+        this.autoRetryAttempt = 0;
 
         let settingsChanged = false;
         if (info.mode === 'tailscale') {
-          if (!this.autoStartOptOut && !this.autoStart) {
-            this.autoStart = true;
-            settingsChanged = true;
-          }
           const resolvedPort = validateHttpsPort(info.httpsPort);
           if (resolvedPort !== null && resolvedPort !== this.httpsPort) {
             this.httpsPort = resolvedPort;
@@ -499,16 +564,22 @@ export class BridgeController implements BridgeControlHandler {
       if (server) {
         await server.closeAll(WS_CLOSE_CODES.BRIDGE_STOPPING, 'Transport disconnected');
       }
+      if (
+        exitedTransport.mode === 'tailscale' &&
+        this.autoStart &&
+        !this.manuallyStopped &&
+        !this.disposed
+      ) {
+        this.scheduleAutoRetry('transport_exit');
+      }
     });
   }
 
   async stop(params: ControlStopRequest = {}): Promise<BridgeStatus> {
     return this.runSerialized(async () => {
-      if (this.autoStart || this.autoStartOptOut) {
-        this.autoStart = false;
-        this.autoStartOptOut = false;
-        this.saveSettings();
-      }
+      // Manual stop is temporary for the current session only; preserve persisted autoStart.
+      this.manuallyStopped = true;
+      this.clearAutoRetryTimer();
       await this.stopInternal(params);
       return this.buildStatusSnapshot(await this.getTailscaleDetection(false));
     });
@@ -518,10 +589,10 @@ export class BridgeController implements BridgeControlHandler {
    * Called by the sidecar entrypoint right after ControlApiServer starts.
    * When persisted `autoStart` is enabled, automatically resumes the Tailscale
    * bridge in the background without ever crashing the sidecar if Tailscale is
-   * temporarily offline.
+   * temporarily offline, scheduling backoff retries until recovery.
    */
   async boot(): Promise<boolean> {
-    if (!this.autoStart) {
+    if (!this.autoStart || this.manuallyStopped || this.disposed) {
       return false;
     }
     try {
@@ -530,9 +601,10 @@ export class BridgeController implements BridgeControlHandler {
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       if (this.state === 'error') {
-        this.lastError = `启动时自动开启 Tailscale 桥接失败（请检查 Tailscale 是否在线）：${message}`;
+        this.lastError = `启动时自动开启 Tailscale 桥接失败，将在后台自动重试（请检查 Tailscale 是否在线）：${message}`;
       }
       console.error(`[${SIDECAR_ID}] auto-start failed (non-fatal): ${message}`);
+      this.scheduleAutoRetry('boot');
       return false;
     }
   }
@@ -593,7 +665,9 @@ export class BridgeController implements BridgeControlHandler {
   async setAutoStart(autoStart: boolean): Promise<BridgeStatus> {
     return this.runSerialized(async () => {
       this.autoStart = autoStart;
-      this.autoStartOptOut = !autoStart;
+      if (!autoStart) {
+        this.clearAutoRetryTimer();
+      }
       this.saveSettings();
       this.audit.log('auto_start_changed', { autoStart });
       return this.buildStatusSnapshot(await this.getTailscaleDetection(false));
@@ -708,6 +782,8 @@ export class BridgeController implements BridgeControlHandler {
   }
 
   async dispose(): Promise<void> {
+    this.disposed = true;
+    this.clearAutoRetryTimer();
     this.pluginUpdater.dispose();
     // Graceful shutdown (SIGINT/SIGTERM) stops the live transport WITHOUT clearing persisted autoStart.
     await this.runSerialized(async () => {
@@ -736,20 +812,135 @@ function isMainModule(): boolean {
   }
 }
 
+export interface WaitForPrimarySlotOptions {
+  pollIntervalMs?: number;
+  shouldStop?: () => boolean;
+  probeFn?: (
+    dataDir: string,
+  ) => Promise<{ alive: true; info: ControlBridgeInfo } | { alive: false }>;
+  onStandby?: (info: ControlBridgeInfo) => void;
+  signal?: AbortSignal;
+}
+
+/**
+ * Prevents duplicate sidecars from overwriting `bridge-control.json` or
+ * spawning competing Tailscale Serve listeners on fallback ports.
+ * Stays alive in passive standby while the primary sidecar is healthy so
+ * `restart_policy: "always"` never enters a rapid respawn loop.
+ */
+export async function waitForPrimarySlot(
+  dataDir: string,
+  options: WaitForPrimarySlotOptions = {},
+): Promise<boolean> {
+  const pollIntervalMs = Math.max(10, options.pollIntervalMs ?? DEFAULT_STANDBY_POLL_INTERVAL_MS);
+  const shouldStop = options.shouldStop ?? (() => false);
+  const probeFn = options.probeFn ?? ((dir: string) => probeControlPeer(dir));
+  const signal = options.signal;
+
+  let announcedStandby = false;
+  while (!shouldStop() && !signal?.aborted) {
+    const peer = await probeFn(dataDir);
+    if (shouldStop() || signal?.aborted) {
+      return false;
+    }
+    if (!peer.alive) {
+      return true;
+    }
+    if (!announcedStandby) {
+      announcedStandby = true;
+      options.onStandby?.(peer.info);
+    }
+    await new Promise<void>((resolveWait) => {
+      const timer = setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort);
+        resolveWait();
+      }, pollIntervalMs);
+      const onAbort = (): void => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        resolveWait();
+      };
+      if (signal) {
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+    });
+  }
+  return false;
+}
+
 export async function runBridgeSidecar(): Promise<void> {
   const dataDir = resolveBridgeDataDir();
   ensurePrivateDir(dataDir);
 
+  let shuttingDown = false;
+  const standbyAbort = new AbortController();
+  let controller: BridgeController | null = null;
+  let controlApi: ControlApiServer | null = null;
+
+  const shutdown = async (signal: string): Promise<void> => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    standbyAbort.abort();
+    console.error(`[${SIDECAR_ID}] received ${signal}, shutting down cleanly...`);
+    if (controller) {
+      try {
+        await controller.dispose();
+      } catch (err) {
+        console.error(`[${SIDECAR_ID}] controller dispose error:`, err);
+      }
+    }
+    if (controlApi) {
+      try {
+        await controlApi.stop();
+      } catch (err) {
+        console.error(`[${SIDECAR_ID}] control API stop error:`, err);
+      }
+    }
+    process.exit(0);
+  };
+
+  process.on('SIGINT', () => {
+    void shutdown('SIGINT');
+  });
+  process.on('SIGTERM', () => {
+    void shutdown('SIGTERM');
+  });
+  process.on('SIGHUP', () => {
+    void shutdown('SIGHUP');
+  });
+
+  const acquired = await waitForPrimarySlot(dataDir, {
+    shouldStop: () => shuttingDown,
+    signal: standbyAbort.signal,
+    onStandby: (peer) => {
+      console.error(
+        `[${SIDECAR_ID}] sidecar detected active primary pid=${peer.pid} (port=${peer.port}); entering passive standby without overwriting bridge-control.json`,
+      );
+    },
+  });
+  if (!acquired || shuttingDown) {
+    process.exit(0);
+  }
+
   const backend = createDesktopSyncBackend();
-  const controller = new BridgeController({
+  controller = new BridgeController({
     dataDir,
     backend,
     lsAddress: process.env.ANTIGRAVITY_LS_ADDRESS ?? null,
   });
 
-  const controlApi = new ControlApiServer({
+  controlApi = new ControlApiServer({
     dataDir,
     handler: controller,
+  });
+
+  const activeControlApi = controlApi;
+  process.on('exit', () => {
+    activeControlApi.removeControlFileIfOwned();
   });
 
   const controlInfo = await controlApi.start();
@@ -764,37 +955,6 @@ export async function runBridgeSidecar(): Promise<void> {
       `[${SIDECAR_ID}] sidecar booted in STOPPED state (pid=${controlInfo.pid}, controlPort=${controlInfo.port}, dataDir=${dataDir})`,
     );
   }
-
-  let shuttingDown = false;
-  const shutdown = async (signal: string): Promise<void> => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    console.error(`[${SIDECAR_ID}] received ${signal}, shutting down cleanly...`);
-    try {
-      await controller.dispose();
-    } catch (err) {
-      console.error(`[${SIDECAR_ID}] controller dispose error:`, err);
-    }
-    try {
-      await controlApi.stop();
-    } catch (err) {
-      console.error(`[${SIDECAR_ID}] control API stop error:`, err);
-    }
-    process.exit(0);
-  };
-
-  process.on('SIGINT', () => {
-    void shutdown('SIGINT');
-  });
-  process.on('SIGTERM', () => {
-    void shutdown('SIGTERM');
-  });
-  process.on('SIGHUP', () => {
-    void shutdown('SIGHUP');
-  });
-  process.on('exit', () => {
-    controlApi.removeControlFileIfOwned();
-  });
 }
 
 if (isMainModule()) {

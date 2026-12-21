@@ -62,7 +62,7 @@
 | **零弹窗移动 ChatUI** | ChatGPT/Claude 风格现代移动端工作台（Android WebView 或同一 Tailnet 下任意手机浏览器）：打开即达**零弹窗新建对话画布**（底部集成项目与模型胶囊 + 快捷卡片），支持**移动端图片上传**（相册/相机/剪贴板粘贴 1–4 张图，客户端自动压缩缩放，支持对话内点击灯箱放大），通过**左侧滑出历史抽屉**切换分组对话，按需呼出**工作区底部抽屉**查阅产出物与只读 `git diff`。 |
 | **桌面对话实时同步** | 使用桌面/手机同步的默认模型或临时指定模型发起新对话、通过 `agentapi send-message` 追加后续指令与**图片附件**（上传至桌面端 `.user_uploaded/` 目录并交由 Agent 通过 `read_file` 查看）、基于 `transcript.jsonl` 增量推送思考/工具步骤与运行状态、预览 Markdown/图片产出物并查看项目只读 `git diff`。 |
 | **应用内自动更新** | 默认直连 [GitHub Releases](https://github.com/teleJa/agy-mobile-bridge/releases)（无需先登录 `tsnet` 或扫码配对桌面），对 `latest.json` 执行 **Ed25519 签名校验**、对 APK 执行双重 `SHA-256` 与**签名证书固定校验**，通过系统 `PackageInstaller` 平滑升级；同时保留经 `tsnet` 桌面端自托管更新作为可选回退通道。 |
-| **纵深安全防线** | 默认关闭（未启动零端口暴露）、`#fragment` 单次 256-bit CSPRNG 二维码（180 秒过期 + 5 次失败自动熔断）、`HttpOnly; Secure; SameSite=Strict` Cookie + 内存态 `x-csrf-token`、严格 `Host`/`Origin`/CSP 校验、`0600` 原子持久化与脱敏 `audit.jsonl`。详见 [SECURITY.md](./SECURITY.md)。 |
+| **纵深安全防线** | 私有 Tailscale Serve 自动启动（零公网暴露，支持随时开关或临时停止）、`#fragment` 单次 256-bit CSPRNG 二维码（180 秒过期 + 5 次失败自动熔断）、`HttpOnly; Secure; SameSite=Strict` Cookie + 内存态 `x-csrf-token`、严格 `Host`/`Origin`/CSP 校验、`0600` 原子持久化与脱敏 `audit.jsonl`。详见 [SECURITY.md](./SECURITY.md)。 |
 
 ---
 
