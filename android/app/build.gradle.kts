@@ -11,13 +11,13 @@ val configuredVersionCode = providers.gradleProperty("agymobile.versionCode")
         raw.toIntOrNull()?.takeIf { it > 0 }
             ?: error("Invalid -Pagymobile.versionCode='$raw' (expected positive integer)")
     }
-    ?: 11
+    ?: 12
 
 val configuredVersionName = providers.gradleProperty("agymobile.versionName")
     .orNull
     ?.trim()
     ?.takeIf { it.isNotEmpty() }
-    ?: "0.8.0"
+    ?: "0.8.1"
 
 val keystoreFileEnv = System.getenv("AGY_KEYSTORE_FILE")?.trim().orEmpty()
 val keystorePasswordEnv = System.getenv("AGY_KEYSTORE_PASSWORD")?.trim().orEmpty()

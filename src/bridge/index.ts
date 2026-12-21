@@ -65,7 +65,7 @@ import {
   type TransportProvider,
 } from './transport.js';
 
-export const BRIDGE_VERSION = '0.8.0';
+export const BRIDGE_VERSION = '0.8.1';
 const TAILSCALE_DETECT_CACHE_MS = 5_000;
 
 export function resolveBridgeDataDir(
