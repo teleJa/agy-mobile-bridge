@@ -6,8 +6,11 @@ import {
 import type {
   ArtifactContent,
   ArtifactSummary,
+  CancelTurnResponse,
+  ConversationQueueState,
   ConversationSummary,
   CreateConversationRequest,
+  EnqueueMessageRequest,
   GitStatusDiff,
   MobileApiResponse,
   MobileSettingsResponse,
@@ -15,10 +18,13 @@ import type {
   PairExchangeRequest,
   PairExchangeResponse,
   ProjectSummary,
+  QueuedMessage,
   SendMessageRequest,
   SendMessageResponse,
   SessionMeResponse,
   TranscriptPageResponse,
+  UpdateQueueControlRequest,
+  UpdateQueuedMessageRequest,
   UploadedImageInfo,
 } from '../shared/types.js';
 
@@ -213,6 +219,12 @@ export function getFriendlyErrorMessage(err: unknown): string {
     }
     if (err.status === 415 || err.code === 'UNSUPPORTED_MEDIA_TYPE') {
       return '仅支持 PNG / JPG / WebP / GIF 图片。';
+    }
+    if (err.code === 'QUEUE_FULL') {
+      return '待发送队列已满（最多 20 条），请先处理或删除部分排队消息。';
+    }
+    if (err.code === 'ITEM_IN_FLIGHT') {
+      return '该排队消息正在发送中，请稍候再操作。';
     }
     if (err.status === 403 && err.code === 'READ_ONLY') {
       return '桌面端当前开启了只读监控模式，请先关闭只读后再操作。';
@@ -449,6 +461,107 @@ export async function sendMessage(
     {
       method: 'POST',
       body,
+      requireCsrf: true,
+    },
+  );
+}
+
+export async function getConversationQueue(
+  conversationId: string,
+): Promise<ConversationQueueState> {
+  return requestJson<ConversationQueueState>(
+    mobileRouteHelpers.conversationQueue(conversationId),
+  );
+}
+
+export async function enqueueMessage(
+  conversationId: string,
+  content: string,
+  opts?: { attachments?: string[] },
+): Promise<{ item: QueuedMessage; state: ConversationQueueState }> {
+  const body: EnqueueMessageRequest = { content };
+  if (opts?.attachments && opts.attachments.length > 0) {
+    body.attachments = opts.attachments;
+  }
+  return requestJson<{ item: QueuedMessage; state: ConversationQueueState }>(
+    mobileRouteHelpers.conversationQueue(conversationId),
+    {
+      method: 'POST',
+      body,
+      requireCsrf: true,
+    },
+  );
+}
+
+export async function updateQueuedMessage(
+  conversationId: string,
+  itemId: string,
+  content: string,
+  opts?: { attachments?: string[] },
+): Promise<ConversationQueueState> {
+  const body: UpdateQueuedMessageRequest = { content };
+  if (opts?.attachments !== undefined) {
+    body.attachments = opts.attachments;
+  }
+  return requestJson<ConversationQueueState>(
+    mobileRouteHelpers.conversationQueueItem(conversationId, itemId),
+    {
+      method: 'PATCH',
+      body,
+      requireCsrf: true,
+    },
+  );
+}
+
+export async function deleteQueuedMessage(
+  conversationId: string,
+  itemId: string,
+): Promise<ConversationQueueState> {
+  return requestJson<ConversationQueueState>(
+    mobileRouteHelpers.conversationQueueItem(conversationId, itemId),
+    {
+      method: 'DELETE',
+      requireCsrf: true,
+    },
+  );
+}
+
+export async function sendQueuedMessageNow(
+  conversationId: string,
+  itemId: string,
+): Promise<{ delivered: SendMessageResponse; state: ConversationQueueState }> {
+  return requestJson<{ delivered: SendMessageResponse; state: ConversationQueueState }>(
+    mobileRouteHelpers.conversationQueueSendNow(conversationId, itemId),
+    {
+      method: 'POST',
+      body: {},
+      requireCsrf: true,
+    },
+  );
+}
+
+export async function updateQueueControl(
+  conversationId: string,
+  req: UpdateQueueControlRequest,
+): Promise<ConversationQueueState> {
+  return requestJson<ConversationQueueState>(
+    mobileRouteHelpers.conversationQueue(conversationId),
+    {
+      method: 'PATCH',
+      body: req,
+      requireCsrf: true,
+    },
+  );
+}
+
+export async function cancelConversationTurn(
+  conversationId: string,
+): Promise<CancelTurnResponse> {
+  return requestJson<CancelTurnResponse>(
+    mobileRouteHelpers.conversationCancel(conversationId),
+    {
+      method: 'POST',
+      body: {},
       requireCsrf: true,
     },
   );

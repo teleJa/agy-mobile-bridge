@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   BackendCapabilities,
+  ConversationQueueState,
   ConversationRunState,
   ConversationSummary,
   TranscriptEntry,
 } from '../../shared/types.js';
 import {
   getConversation,
+  getConversationQueue,
   getFriendlyErrorMessage,
   getTranscript,
   listArtifacts,
@@ -39,7 +41,8 @@ interface ActiveChatViewProps {
   readOnly: boolean;
   capabilities: BackendCapabilities;
   wsStatus: WsConnectionStatus;
-  livePatch: LiveTranscriptPatch | null;
+  livePatches: LiveTranscriptPatch[];
+  liveQueue: ConversationQueueState | null;
   onOpenDrawer: () => void;
   onStartNewChat: () => void;
   onReconnectWs: () => void;
@@ -47,6 +50,7 @@ interface ActiveChatViewProps {
   onUpdateSubscriptionCursor: (conversationId: string, afterStepIndex: number) => void;
   onUnsubscribeConversation: (conversationId: string) => void;
   onConversationUpdated: (patch: Partial<ConversationSummary> & { id: string }) => void;
+  onNotify: (message: string) => void;
 }
 
 function mergeTranscriptEntries(
@@ -78,7 +82,8 @@ export function ActiveChatView({
   readOnly,
   capabilities,
   wsStatus,
-  livePatch,
+  livePatches,
+  liveQueue,
   onOpenDrawer,
   onStartNewChat,
   onReconnectWs,
@@ -86,12 +91,19 @@ export function ActiveChatView({
   onUpdateSubscriptionCursor,
   onUnsubscribeConversation,
   onConversationUpdated,
+  onNotify,
 }: ActiveChatViewProps) {
   const [conversation, setConversation] = useState<ConversationSummary | null>(initialConversation);
   const [entries, setEntries] = useState<TranscriptEntry[]>([]);
   const [runState, setRunState] = useState<ConversationRunState>(
     initialConversation?.runState ?? 'RUN_STATE_IDLE',
   );
+  const [queueState, setQueueState] = useState<ConversationQueueState>({
+    conversationId,
+    items: [],
+    paused: false,
+    lastError: null,
+  });
   const [hasMore, setHasMore] = useState(false);
   const [nextCursor, setNextCursor] = useState<number | undefined>(undefined);
   const [loading, setLoading] = useState(true);
@@ -116,9 +128,10 @@ export function ActiveChatView({
     setLoading(true);
     setError(null);
     try {
-      const [page, conv] = await Promise.all([
+      const [page, conv, queue] = await Promise.all([
         getTranscript(conversationId, { limit: 100 }),
         getConversation(conversationId).catch(() => null),
+        getConversationQueue(conversationId).catch(() => null),
       ]);
       const sorted = [...page.entries].sort((a, b) => a.stepIndex - b.stepIndex);
       setEntries(sorted);
@@ -128,6 +141,9 @@ export function ActiveChatView({
       if (conv) {
         setConversation(conv);
         onConversationUpdated(conv);
+      }
+      if (queue && queue.conversationId === conversationId) {
+        setQueueState(queue);
       }
 
       const maxStep = sorted.length > 0 ? sorted[sorted.length - 1].stepIndex : undefined;
@@ -146,6 +162,12 @@ export function ActiveChatView({
     setArtifactsCount(null);
     setDiffFilesCount(null);
     setEntries([]);
+    setQueueState({
+      conversationId,
+      items: [],
+      paused: false,
+      lastError: null,
+    });
     setHasMore(false);
     setNextCursor(undefined);
     maxStepRef.current = undefined;
@@ -201,15 +223,23 @@ export function ActiveChatView({
     return () => window.clearTimeout(timer);
   }, [conversationId, optimisticPrompt, entries.length, onUpdateSubscriptionCursor]);
 
-  // Apply live WS transcript / conversation_state updates
+  // Apply live WS transcript / conversation_state updates in sequence without dropping batched events
   useEffect(() => {
-    if (!livePatch || livePatch.conversationId !== conversationId) return;
-    if (livePatch.seq === lastPatchSeqRef.current) return;
-    lastPatchSeqRef.current = livePatch.seq;
+    if (livePatches.length === 0) return;
+    const pending = livePatches.filter((p) => p.seq > lastPatchSeqRef.current);
+    if (pending.length === 0) return;
+    lastPatchSeqRef.current = pending[pending.length - 1]!.seq;
 
-    if (livePatch.entries) {
+    const relevant = pending.filter((p) => p.conversationId === conversationId);
+    if (relevant.length === 0) return;
+
+    const entryPatches = relevant.filter((p) => p.entries);
+    if (entryPatches.length > 0) {
       setEntries((prev) => {
-        const next = mergeTranscriptEntries(prev, livePatch.entries ?? [], livePatch.reset);
+        let next = prev;
+        for (const p of entryPatches) {
+          next = mergeTranscriptEntries(next, p.entries ?? [], p.reset);
+        }
         const maxStep = next.length > 0 ? next[next.length - 1].stepIndex : undefined;
         if (maxStep !== undefined) {
           maxStepRef.current = maxStep;
@@ -218,22 +248,38 @@ export function ActiveChatView({
         return next;
       });
     }
-    if (livePatch.runState) {
-      setRunState(livePatch.runState);
+
+    let latestRunState: ConversationRunState | undefined;
+    let latestTitle: string | undefined;
+    let latestSummary: string | undefined;
+    for (const p of relevant) {
+      if (p.runState) latestRunState = p.runState;
+      if (p.title) latestTitle = p.title;
+      if (p.summary) latestSummary = p.summary;
     }
-    if (livePatch.title || livePatch.summary || livePatch.runState) {
+
+    if (latestRunState) {
+      setRunState(latestRunState);
+    }
+    if (latestTitle || latestSummary || latestRunState) {
       setConversation((prev) =>
         prev
           ? {
               ...prev,
-              ...(livePatch.title ? { title: livePatch.title } : {}),
-              ...(livePatch.summary ? { summary: livePatch.summary } : {}),
-              ...(livePatch.runState ? { runState: livePatch.runState } : {}),
+              ...(latestTitle ? { title: latestTitle } : {}),
+              ...(latestSummary ? { summary: latestSummary } : {}),
+              ...(latestRunState ? { runState: latestRunState } : {}),
             }
           : prev,
       );
     }
-  }, [conversationId, livePatch, onUpdateSubscriptionCursor]);
+  }, [conversationId, livePatches, onUpdateSubscriptionCursor]);
+
+  // Apply live WS queue snapshot independently so it never overwrites transcript/runState patches
+  useEffect(() => {
+    if (!liveQueue || liveQueue.conversationId !== conversationId) return;
+    setQueueState(liveQueue);
+  }, [conversationId, liveQueue]);
 
   const handleLoadOlder = async () => {
     if (loadingOlder || !hasMore) return;
@@ -385,6 +431,7 @@ export function ActiveChatView({
         conversationId={conversationId}
         entries={entries}
         runState={runState}
+        queueState={queueState}
         projectName={resolvedProjectName}
         defaultModel={defaultModel}
         optimisticPrompt={optimisticPrompt}
@@ -397,6 +444,12 @@ export function ActiveChatView({
         onLoadOlder={() => void handleLoadOlder()}
         onRetryLoad={() => void loadInitialTranscript()}
         onMessageSent={handleMessageSent}
+        onQueueStateChange={setQueueState}
+        onRunStateChange={(nextState) => {
+          setRunState(nextState);
+          onConversationUpdated({ id: conversationId, runState: nextState });
+        }}
+        onNotify={onNotify}
       />
 
       <WorkspaceSheet

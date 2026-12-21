@@ -34,12 +34,15 @@ import {
 } from '../../shared/protocol.js';
 import type {
   BridgeStatus,
+  CancelTurnResponse,
   ControlApiResponse,
+  ConversationQueueState,
   ConversationSummary,
   CreateConversationRequest,
   MobileApiResponse,
   MobileSettingsResponse,
   PairExchangeResponse,
+  QueuedMessage,
   SessionMeResponse,
   TranscriptEntry,
   TranscriptPageResponse,
@@ -1958,6 +1961,276 @@ describe('bridge end-to-end: Control API + Mobile HTTP/WS security + pairing + l
       await controller.dispose();
       await backend.dispose?.();
       await new Promise<void>((resolveClose) => lsServer.close(() => resolveClose()));
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('supports conversation queue CRUD, send-now, WS conversation_queue push, CSRF/read-only guards, and /cancel (unsupported & supported)', async () => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'agy-queue-e2e-'));
+    const dataDir = join(tmpRoot, 'data');
+    const mobileUiDir = join(tmpRoot, 'mobile-ui');
+    mkdirSync(mobileUiDir, { recursive: true });
+    writeFileSync(join(mobileUiDir, 'index.html'), '<!doctype html><title>test</title>');
+
+    const mock = createMockBackend();
+    const origGetConv = mock.backend.getConversation.bind(mock.backend);
+    let currentRunState: ConversationSummary['runState'] = 'RUN_STATE_RUNNING';
+    mock.backend.getConversation = async (id) => {
+      const c = await origGetConv(id);
+      return c ? { ...c, runState: currentRunState } : null;
+    };
+
+    const controller = new BridgeController({
+      dataDir,
+      backend: mock.backend,
+      mobileUiDir,
+      env: { ...process.env, [ENV_ALLOW_LOOPBACK]: '1' },
+      disableAutoUpdateScheduler: true,
+    });
+
+    try {
+      const status = await controller.start({ mode: 'loopback' });
+      assert.ok(status.transport && status.pairing);
+      const localPort = status.transport.localPort;
+      const host = status.transport.host;
+      const origin = status.transport.origin;
+      const pairCode = new URL(status.pairing.pairUrl).hash.slice(3);
+
+      const pairRes = await rawHttp({
+        port: localPort,
+        method: 'POST',
+        path: MOBILE_ROUTES.PAIR_EXCHANGE,
+        headers: { Host: host, Origin: origin, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: pairCode, deviceName: 'Queue Phone' }),
+      });
+      assert.equal(pairRes.status, 200);
+      const pairJson = JSON.parse(pairRes.body) as MobileApiResponse<PairExchangeResponse>;
+      assert.equal(pairJson.ok, true);
+      if (!pairJson.ok) return;
+      const csrfToken = pairJson.data.csrfToken;
+      const setCookie = pairRes.headers['set-cookie'];
+      const cookiePair = (Array.isArray(setCookie) ? setCookie[0] : setCookie ?? '').split(';')[0] ?? '';
+
+      const ws = new WebSocket(`${status.transport.wsUrl}`, {
+        headers: { Host: host, Origin: origin, Cookie: cookiePair },
+      });
+      const queueEvents: Array<Extract<WsServerEvent, { type: 'conversation_queue' }>> = [];
+      ws.on('message', (data) => {
+        const evt = JSON.parse(data.toString('utf8')) as WsServerEvent;
+        if (evt.type === 'conversation_queue') {
+          queueEvents.push(evt);
+        }
+      });
+      const helloPromise = nextWsMessage(ws);
+      await new Promise<void>((resolve, reject) => {
+        ws.once('open', () => resolve());
+        ws.once('error', reject);
+      });
+      assert.equal((await helloPromise).type, 'hello');
+
+      ws.send(JSON.stringify({ type: 'subscribe', conversationId: 'conv-1' }));
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      assert.ok(queueEvents.length >= 1, 'Expected initial conversation_queue snapshot on subscribe');
+      assert.equal(queueEvents[0]?.items.length, 0);
+
+      // CSRF enforcement on POST /queue
+      const noCsrfRes = await rawHttp({
+        port: localPort,
+        method: 'POST',
+        path: mobileRouteHelpers.conversationQueue('conv-1'),
+        headers: { Host: host, Origin: origin, Cookie: cookiePair, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: 'blocked' }),
+      });
+      assert.equal(noCsrfRes.status, 403);
+      assert.equal(JSON.parse(noCsrfRes.body).code, 'INVALID_CSRF');
+
+      // Enqueue two items while RUNNING
+      const authHeaders = {
+        Host: host,
+        Origin: origin,
+        Cookie: cookiePair,
+        [CSRF_HEADER_NAME]: csrfToken,
+        'Content-Type': 'application/json',
+      };
+      const enq1 = await rawHttp({
+        port: localPort,
+        method: 'POST',
+        path: mobileRouteHelpers.conversationQueue('conv-1'),
+        headers: authHeaders,
+        body: JSON.stringify({ content: 'queued alpha' }),
+      });
+      assert.equal(enq1.status, 201);
+      const enq1Json = JSON.parse(enq1.body) as MobileApiResponse<{
+        item: QueuedMessage;
+        state: ConversationQueueState;
+      }>;
+      assert.equal(enq1Json.ok, true);
+      if (!enq1Json.ok) return;
+
+      const enq2 = await rawHttp({
+        port: localPort,
+        method: 'POST',
+        path: mobileRouteHelpers.conversationQueue('conv-1'),
+        headers: authHeaders,
+        body: JSON.stringify({ content: 'queued beta' }),
+      });
+      assert.equal(enq2.status, 201);
+      const enq2Json = JSON.parse(enq2.body) as MobileApiResponse<{
+        item: QueuedMessage;
+        state: ConversationQueueState;
+      }>;
+      assert.equal(enq2Json.ok, true);
+      if (!enq2Json.ok) return;
+
+      // Update item #1
+      const patchRes = await rawHttp({
+        port: localPort,
+        method: 'PATCH',
+        path: mobileRouteHelpers.conversationQueueItem('conv-1', enq1Json.data.item.id),
+        headers: authHeaders,
+        body: JSON.stringify({ content: 'queued alpha edited' }),
+      });
+      assert.equal(patchRes.status, 200);
+      const patchJson = JSON.parse(patchRes.body) as MobileApiResponse<ConversationQueueState>;
+      assert.equal(patchJson.ok, true);
+      if (patchJson.ok) {
+        assert.equal(patchJson.data.items[0]?.content, 'queued alpha edited');
+      }
+
+      // POST /cancel when cancelTurn: false -> 200 DESKTOP_CANCEL_UNSUPPORTED and pauses queue
+      const cancelUnsupported = await rawHttp({
+        port: localPort,
+        method: 'POST',
+        path: mobileRouteHelpers.conversationCancel('conv-1'),
+        headers: authHeaders,
+        body: JSON.stringify({}),
+      });
+      assert.equal(cancelUnsupported.status, 200);
+      const cancelJson = JSON.parse(cancelUnsupported.body) as MobileApiResponse<CancelTurnResponse>;
+      assert.equal(cancelJson.ok, true);
+      if (cancelJson.ok) {
+        assert.equal(cancelJson.data.cancelled, false);
+        assert.equal(cancelJson.data.queuePaused, true);
+        assert.equal(cancelJson.data.queuedCount, 2);
+        assert.equal(cancelJson.data.reason, 'DESKTOP_CANCEL_UNSUPPORTED');
+      }
+
+      // Send item #2 immediately via send-now
+      const sendNowRes = await rawHttp({
+        port: localPort,
+        method: 'POST',
+        path: mobileRouteHelpers.conversationQueueSendNow('conv-1', enq2Json.data.item.id),
+        headers: authHeaders,
+        body: JSON.stringify({}),
+      });
+      assert.equal(sendNowRes.status, 200);
+      assert.equal(mock.sentMessages.length, 1);
+      assert.equal(mock.sentMessages[0]?.content, 'queued beta');
+
+      // Delete item #1
+      const delRes = await rawHttp({
+        port: localPort,
+        method: 'DELETE',
+        path: mobileRouteHelpers.conversationQueueItem('conv-1', enq1Json.data.item.id),
+        headers: authHeaders,
+      });
+      assert.equal(delRes.status, 200);
+      const delJson = JSON.parse(delRes.body) as MobileApiResponse<ConversationQueueState>;
+      assert.equal(delJson.ok, true);
+      if (delJson.ok) {
+        assert.equal(delJson.data.items.length, 0);
+      }
+
+      // Verify WS pushed conversation_queue updates
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      assert.ok(queueEvents.some((e) => e.items.length === 2));
+      assert.ok(queueEvents.some((e) => e.paused === true));
+
+      // Read-only blocks queue and cancel mutations
+      controller.setReadOnly(true);
+      for (const reqSpec of [
+        { method: 'POST', path: mobileRouteHelpers.conversationQueue('conv-1'), body: { content: 'ro' } },
+        { method: 'PATCH', path: mobileRouteHelpers.conversationQueue('conv-1'), body: { paused: false } },
+        { method: 'POST', path: mobileRouteHelpers.conversationCancel('conv-1'), body: {} },
+      ]) {
+        const roRes = await rawHttp({
+          port: localPort,
+          method: reqSpec.method,
+          path: reqSpec.path,
+          headers: authHeaders,
+          body: JSON.stringify(reqSpec.body),
+        });
+        assert.equal(roRes.status, 403);
+        assert.equal(JSON.parse(roRes.body).code, 'READ_ONLY');
+      }
+
+      ws.close();
+      await controller.dispose();
+
+      // Now verify POST /cancel when backend supports cancelTurn: true
+      const tmpRoot2 = mkdtempSync(join(tmpdir(), 'agy-cancel-ok-'));
+      const dataDir2 = join(tmpRoot2, 'data');
+      const cancelledIds: string[] = [];
+      const mock2 = createMockBackend();
+      mock2.backend.capabilities.cancelTurn = true;
+      mock2.backend.cancelTurn = async (id) => {
+        cancelledIds.push(id);
+      };
+      const controller2 = new BridgeController({
+        dataDir: dataDir2,
+        backend: mock2.backend,
+        mobileUiDir,
+        env: { ...process.env, [ENV_ALLOW_LOOPBACK]: '1' },
+        disableAutoUpdateScheduler: true,
+      });
+      try {
+        const s2 = await controller2.start({ mode: 'loopback' });
+        assert.ok(s2.transport && s2.pairing);
+        const code2 = new URL(s2.pairing.pairUrl).hash.slice(3);
+        const pr2 = await rawHttp({
+          port: s2.transport.localPort,
+          method: 'POST',
+          path: MOBILE_ROUTES.PAIR_EXCHANGE,
+          headers: {
+            Host: s2.transport.host,
+            Origin: s2.transport.origin,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ code: code2 }),
+        });
+        const pj2 = JSON.parse(pr2.body) as MobileApiResponse<PairExchangeResponse>;
+        assert.equal(pj2.ok, true);
+        if (!pj2.ok) return;
+        const sc2 = pr2.headers['set-cookie'];
+        const cp2 = (Array.isArray(sc2) ? sc2[0] : sc2 ?? '').split(';')[0] ?? '';
+
+        const cRes = await rawHttp({
+          port: s2.transport.localPort,
+          method: 'POST',
+          path: mobileRouteHelpers.conversationCancel('conv-1'),
+          headers: {
+            Host: s2.transport.host,
+            Origin: s2.transport.origin,
+            Cookie: cp2,
+            [CSRF_HEADER_NAME]: pj2.data.csrfToken,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({}),
+        });
+        assert.equal(cRes.status, 200);
+        const cj = JSON.parse(cRes.body) as MobileApiResponse<CancelTurnResponse>;
+        assert.equal(cj.ok, true);
+        if (cj.ok) {
+          assert.equal(cj.data.cancelled, true);
+          assert.equal(cj.data.runState, 'RUN_STATE_CANCELLING');
+        }
+        assert.deepEqual(cancelledIds, ['conv-1']);
+      } finally {
+        await controller2.dispose();
+        rmSync(tmpRoot2, { recursive: true, force: true });
+      }
+    } finally {
+      await controller.dispose();
       rmSync(tmpRoot, { recursive: true, force: true });
     }
   });

@@ -9,13 +9,22 @@ import {
 } from 'react';
 import type {
   BackendCapabilities,
+  ConversationQueueState,
   ConversationRunState,
+  QueuedMessage,
   TranscriptEntry,
   TranscriptImage,
 } from '../../shared/types.js';
 import {
+  cancelConversationTurn,
+  deleteQueuedMessage,
+  enqueueMessage,
+  getConversationQueue,
   getFriendlyErrorMessage,
   sendMessage,
+  sendQueuedMessageNow,
+  updateQueueControl,
+  updateQueuedMessage,
   uploadConversationImage,
 } from '../api.js';
 import {
@@ -38,13 +47,23 @@ import {
   IconAlert,
   IconArrowDown,
   IconArrowUp,
+  IconCheck,
   IconChevronRight,
+  IconClock,
+  IconClose,
+  IconCopy,
+  IconEdit,
   IconImage,
+  IconInfo,
   IconLock,
   IconLogo,
+  IconPause,
+  IconPlay,
   IconSmartphone,
   IconSparkles,
+  IconStop,
   IconTerminal,
+  IconTrash,
 } from './Icons.js';
 import { ImageLightbox, type LightboxImage } from './ImageLightbox.js';
 import {
@@ -70,10 +89,16 @@ interface OptimisticSentMessage {
   baselineStep: number;
 }
 
+type ComposerMode =
+  | { kind: 'normal' }
+  | { kind: 'edit-queue'; itemId: string; index: number; attachments?: string[] }
+  | { kind: 'resend'; originalContent: string };
+
 interface ChatTabProps {
   conversationId: string;
   entries: TranscriptEntry[];
   runState: ConversationRunState;
+  queueState: ConversationQueueState;
   projectName?: string;
   defaultModel: string;
   optimisticPrompt?: OptimisticPromptHint | null;
@@ -86,6 +111,36 @@ interface ChatTabProps {
   onLoadOlder: () => void;
   onRetryLoad: () => void;
   onMessageSent: () => void;
+  onQueueStateChange: (state: ConversationQueueState) => void;
+  onRunStateChange: (state: ConversationRunState) => void;
+  onNotify: (message: string) => void;
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (!text) return false;
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // fall through to textarea fallback
+    }
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
+    ta.style.top = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
 }
 
 function formatUsageFooter(entry: TranscriptEntry): string | null {
@@ -164,16 +219,36 @@ function UserImageThumb({
 function MessageItem({
   entry,
   conversationId,
+  canEditResend,
   onOpenImage,
+  onCopyText,
+  onEditResend,
 }: {
   entry: TranscriptEntry;
   conversationId: string;
+  canEditResend: boolean;
   onOpenImage: (image: LightboxImage) => void;
+  onCopyText: (text: string) => Promise<boolean>;
+  onEditResend: (text: string) => void;
 }) {
   const timeText = formatClockTime(entry.createdAt);
+  const [copied, setCopied] = useState(false);
+  const copiedTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = null;
+      }
+    };
+  }, []);
 
   if (entry.role === 'user') {
     const layout = getUserBubbleLayout(entry);
+    const trimmedContent = entry.content.trim();
+    const showCopy = trimmedContent.length > 0;
+    const showEdit = canEditResend && trimmedContent.length > 0;
     return (
       <div className="msg-row msg-row-user">
         <div className={`user-bubble ${layout.isImageOnly ? 'is-image-only' : ''}`}>
@@ -200,6 +275,46 @@ function MessageItem({
             {timeText && <span className="msg-time-on-accent">{timeText}</span>}
           </div>
         </div>
+        {(showCopy || showEdit) && (
+          <div className="user-msg-actions" role="group" aria-label="消息操作">
+            {showCopy && (
+              <button
+                type="button"
+                className="user-msg-action-btn"
+                onClick={() => {
+                  void onCopyText(entry.content).then((ok) => {
+                    if (!ok) return;
+                    setCopied(true);
+                    if (copiedTimerRef.current !== null) {
+                      window.clearTimeout(copiedTimerRef.current);
+                    }
+                    copiedTimerRef.current = window.setTimeout(() => {
+                      setCopied(false);
+                      copiedTimerRef.current = null;
+                    }, 1500);
+                  });
+                }}
+                aria-label={copied ? '已复制' : '复制消息'}
+                title="复制"
+              >
+                {copied ? <IconCheck size={12} /> : <IconCopy size={12} />}
+                <span>{copied ? '已复制' : '复制'}</span>
+              </button>
+            )}
+            {showEdit && (
+              <button
+                type="button"
+                className="user-msg-action-btn"
+                onClick={() => onEditResend(entry.content)}
+                aria-label="编辑重发"
+                title="编辑重发"
+              >
+                <IconEdit size={12} />
+                <span>编辑重发</span>
+              </button>
+            )}
+          </div>
+        )}
       </div>
     );
   }
@@ -366,6 +481,7 @@ export function ChatTab({
   conversationId,
   entries,
   runState,
+  queueState,
   projectName,
   defaultModel,
   optimisticPrompt,
@@ -378,12 +494,20 @@ export function ChatTab({
   onLoadOlder,
   onRetryLoad,
   onMessageSent,
+  onQueueStateChange,
+  onRunStateChange,
+  onNotify,
 }: ChatTabProps) {
   const [draft, setDraft] = useState('');
   const [pendingImages, setPendingImages] = useState<PendingImageItem[]>([]);
   const [sending, setSending] = useState(false);
+  const [stopping, setStopping] = useState(false);
   const [sendStatus, setSendStatus] = useState<string | null>(null);
   const [sendError, setSendError] = useState<string | null>(null);
+  const [cancelNotice, setCancelNotice] = useState<string | null>(null);
+  const [composerMode, setComposerMode] = useState<ComposerMode>({ kind: 'normal' });
+  const [busyQueueItemId, setBusyQueueItemId] = useState<string | null>(null);
+  const [queueControlBusy, setQueueControlBusy] = useState(false);
   const [optimisticSent, setOptimisticSent] = useState<OptimisticSentMessage | null>(null);
   const [hasUnreadBelow, setHasUnreadBelow] = useState(false);
   const [lightboxImage, setLightboxImage] = useState<LightboxImage | null>(null);
@@ -440,8 +564,13 @@ export function ChatTab({
     nearBottomRef.current = true;
     setHasUnreadBelow(false);
     setSending(false);
+    setStopping(false);
     setSendError(null);
     setSendStatus(null);
+    setCancelNotice(null);
+    setComposerMode({ kind: 'normal' });
+    setBusyQueueItemId(null);
+    setQueueControlBusy(false);
     setOptimisticSent(null);
     setLightboxImage(null);
     if (pendingImagesRef.current.length > 0) {
@@ -462,6 +591,27 @@ export function ChatTab({
       setOptimisticSent(null);
     }
   }, [entries, conversationId, optimisticSent]);
+
+  // Keep edit-queue composer mode synced if the target item is removed/sent remotely
+  useEffect(() => {
+    if (composerMode.kind !== 'edit-queue') return;
+    if (queueState.conversationId !== conversationId) return;
+    const idx = queueState.items.findIndex((item) => item.id === composerMode.itemId);
+    if (idx < 0) {
+      setComposerMode({ kind: 'normal' });
+      return;
+    }
+    if (idx + 1 !== composerMode.index) {
+      setComposerMode({ ...composerMode, index: idx + 1 });
+    }
+  }, [composerMode, conversationId, queueState]);
+
+  // Clear stale cancel-unsupported banner once the conversation returns idle
+  useEffect(() => {
+    if (runState === 'RUN_STATE_IDLE' && cancelNotice) {
+      setCancelNotice(null);
+    }
+  }, [runState, cancelNotice]);
 
   const scrollToBottom = useCallback((behavior: ScrollBehavior = 'smooth') => {
     const el = scrollRef.current;
@@ -497,6 +647,7 @@ export function ChatTab({
     if (!ta) return;
     ta.style.height = 'auto';
     ta.style.height = `${Math.min(ta.scrollHeight, 120)}px`;
+    ta.style.overflowY = ta.scrollHeight > 120 ? 'auto' : 'hidden';
   }, [draft]);
 
   const handleScroll = () => {
@@ -510,8 +661,194 @@ export function ChatTab({
     }
   };
 
+  const isRunning = runState === 'RUN_STATE_RUNNING' || showOptimistic;
+  const isCancelling = runState === 'RUN_STATE_CANCELLING';
+  const isBusy = isRunning || isCancelling;
+  const isEditingQueue = composerMode.kind === 'edit-queue';
+  const queuedItems =
+    queueState.conversationId === conversationId ? queueState.items : [];
+  const shouldEnqueue = isBusy || queuedItems.length > 0;
+  const hasDraftContent = draft.trim().length > 0 || pendingImages.length > 0;
+  const canEditResend = !readOnly && capabilities.sendMessage;
+
   const canUploadImage =
-    !readOnly && capabilities.sendMessage && capabilities.uploadImage;
+    !readOnly && capabilities.sendMessage && capabilities.uploadImage && !isEditingQueue;
+
+  const handleCopyMessage = useCallback(
+    async (text: string): Promise<boolean> => {
+      const ok = await copyTextToClipboard(text);
+      onNotify(ok ? '已复制消息' : '复制失败，请长按文本复制');
+      return ok;
+    },
+    [onNotify],
+  );
+
+  const handleStartEditResend = useCallback(
+    (content: string) => {
+      if (readOnly || !capabilities.sendMessage || sending) return;
+      setComposerMode({ kind: 'resend', originalContent: content });
+      setDraft(content);
+      setSendError(null);
+      requestAnimationFrame(() => {
+        const ta = textareaRef.current;
+        if (!ta) return;
+        ta.focus();
+        const len = ta.value.length;
+        ta.setSelectionRange(len, len);
+      });
+    },
+    [capabilities.sendMessage, readOnly, sending],
+  );
+
+  const handleStartEditQueueItem = useCallback(
+    (item: QueuedMessage, index: number) => {
+      if (readOnly || sending) return;
+      setComposerMode({
+        kind: 'edit-queue',
+        itemId: item.id,
+        index,
+        attachments: item.attachments ? [...item.attachments] : undefined,
+      });
+      setDraft(item.content);
+      setSendError(null);
+      requestAnimationFrame(() => {
+        const ta = textareaRef.current;
+        if (!ta) return;
+        ta.focus();
+        const len = ta.value.length;
+        ta.setSelectionRange(len, len);
+      });
+    },
+    [readOnly, sending],
+  );
+
+  const handleCancelComposerMode = useCallback(() => {
+    setComposerMode({ kind: 'normal' });
+    setDraft('');
+    setSendError(null);
+  }, []);
+
+  const handleDeleteQueueItem = async (itemId: string) => {
+    if (readOnly || busyQueueItemId) return;
+    setBusyQueueItemId(itemId);
+    setSendError(null);
+    try {
+      const nextState = await deleteQueuedMessage(conversationId, itemId);
+      if (activeConvIdRef.current !== conversationId) return;
+      onQueueStateChange(nextState);
+      if (composerMode.kind === 'edit-queue' && composerMode.itemId === itemId) {
+        setComposerMode({ kind: 'normal' });
+        setDraft('');
+      }
+      onNotify('已移除排队消息');
+    } catch (err) {
+      if (activeConvIdRef.current === conversationId) {
+        setSendError(getFriendlyErrorMessage(err));
+      }
+    } finally {
+      if (activeConvIdRef.current === conversationId) {
+        setBusyQueueItemId(null);
+      }
+    }
+  };
+
+  const handleSendQueueItemNow = async (itemId: string) => {
+    if (readOnly || busyQueueItemId) return;
+    setBusyQueueItemId(itemId);
+    setSendError(null);
+    try {
+      const res = await sendQueuedMessageNow(conversationId, itemId);
+      if (activeConvIdRef.current !== conversationId) return;
+      onQueueStateChange(res.state);
+      if (composerMode.kind === 'edit-queue' && composerMode.itemId === itemId) {
+        setComposerMode({ kind: 'normal' });
+        setDraft('');
+      }
+      nearBottomRef.current = true;
+      onMessageSent();
+      onNotify('已立即插队发送');
+    } catch (err) {
+      if (activeConvIdRef.current === conversationId) {
+        setSendError(getFriendlyErrorMessage(err));
+      }
+    } finally {
+      if (activeConvIdRef.current === conversationId) {
+        setBusyQueueItemId(null);
+      }
+    }
+  };
+
+  const handleToggleQueuePaused = async () => {
+    if (readOnly || queueControlBusy || queuedItems.length === 0) return;
+    setQueueControlBusy(true);
+    setSendError(null);
+    try {
+      const nextPaused = !queueState.paused;
+      const nextState = await updateQueueControl(conversationId, { paused: nextPaused });
+      if (activeConvIdRef.current !== conversationId) return;
+      onQueueStateChange(nextState);
+      onNotify(nextPaused ? '已暂停待发送队列' : '已恢复自动发送队列');
+    } catch (err) {
+      if (activeConvIdRef.current === conversationId) {
+        setSendError(getFriendlyErrorMessage(err));
+      }
+    } finally {
+      if (activeConvIdRef.current === conversationId) {
+        setQueueControlBusy(false);
+      }
+    }
+  };
+
+  const handleStop = async () => {
+    if (sending) {
+      sendGenerationRef.current += 1;
+      sendAbortRef.current?.abort();
+      sendAbortRef.current = null;
+      setSending(false);
+      setSendStatus(null);
+      setPendingImages((prev) =>
+        prev.map((it) => (it.status === 'uploading' ? { ...it, status: 'ready' } : it)),
+      );
+      onNotify('已中止上传');
+      return;
+    }
+
+    if (!isBusy || stopping || readOnly) return;
+    const targetConvId = conversationId;
+    setStopping(true);
+    setSendError(null);
+    try {
+      const res = await cancelConversationTurn(targetConvId);
+      if (activeConvIdRef.current !== targetConvId) return;
+
+      if (res.cancelled) {
+        onRunStateChange('RUN_STATE_CANCELLING');
+        setCancelNotice(null);
+        onNotify(res.queuePaused ? '已请求停止并暂停队列' : '已请求停止当前生成');
+      } else {
+        const noticeText = res.queuePaused
+          ? `桌面端暂未开放远程强停 RPC，已暂停 ${res.queuedCount} 条待发队列；如需中止当前输出，请在桌面端点击 Stop。`
+          : '桌面端暂未开放远程强停 RPC，无法直接中断当前输出；如需立即中止，请在桌面端点击 Stop。';
+        setCancelNotice(noticeText);
+        onNotify(res.queuePaused ? '已暂停待发队列（桌面端需手动 Stop）' : '桌面端暂不支持远程强停');
+      }
+
+      if (res.queuePaused) {
+        const refreshedQueue = await getConversationQueue(targetConvId).catch(() => null);
+        if (refreshedQueue && activeConvIdRef.current === targetConvId) {
+          onQueueStateChange(refreshedQueue);
+        }
+      }
+    } catch (err) {
+      if (activeConvIdRef.current === targetConvId) {
+        setSendError(getFriendlyErrorMessage(err));
+      }
+    } finally {
+      if (activeConvIdRef.current === targetConvId) {
+        setStopping(false);
+      }
+    }
+  };
 
   const handleAddImageFiles = (files: FileList | File[]) => {
     if (!canUploadImage || sending) return;
@@ -552,12 +889,44 @@ export function ChatTab({
   const handleSend = async () => {
     const text = draft.trim();
     const currentImages = pendingImagesRef.current;
-    if (
-      (!text && currentImages.length === 0) ||
-      sending ||
-      readOnly ||
-      !capabilities.sendMessage
-    ) {
+    if (sending || readOnly || !capabilities.sendMessage) {
+      return;
+    }
+
+    if (composerMode.kind === 'edit-queue') {
+      const preservedAttachments = composerMode.attachments;
+      if (!text && (!preservedAttachments || preservedAttachments.length === 0)) {
+        setSendError('排队消息内容不能为空');
+        return;
+      }
+      const targetConvId = conversationId;
+      const targetItemId = composerMode.itemId;
+      setSending(true);
+      setSendStatus('保存修改…');
+      setSendError(null);
+      try {
+        const nextState = await updateQueuedMessage(targetConvId, targetItemId, text, {
+          ...(preservedAttachments !== undefined ? { attachments: preservedAttachments } : {}),
+        });
+        if (activeConvIdRef.current !== targetConvId) return;
+        onQueueStateChange(nextState);
+        setComposerMode({ kind: 'normal' });
+        setDraft('');
+        onNotify('已更新排队消息');
+      } catch (err) {
+        if (activeConvIdRef.current === targetConvId) {
+          setSendError(getFriendlyErrorMessage(err));
+        }
+      } finally {
+        if (activeConvIdRef.current === targetConvId) {
+          setSending(false);
+          setSendStatus(null);
+        }
+      }
+      return;
+    }
+
+    if (!text && currentImages.length === 0) {
       return;
     }
 
@@ -638,6 +1007,24 @@ export function ChatTab({
       }
 
       if (isStale()) return;
+
+      if (shouldEnqueue) {
+        setSendStatus('入队中…');
+        const res = await enqueueMessage(
+          targetConvId,
+          text,
+          attachments.length > 0 ? { attachments } : undefined,
+        );
+        if (isStale()) return;
+        onQueueStateChange(res.state);
+        setDraft('');
+        setComposerMode({ kind: 'normal' });
+        revokePendingImages(pendingImagesRef.current);
+        setPendingImages([]);
+        onNotify('已加入待发送队列');
+        return;
+      }
+
       setSendStatus('发送中…');
       const baselineStep = latestStepRef.current;
 
@@ -649,6 +1036,7 @@ export function ChatTab({
 
       if (isStale()) return;
       setDraft('');
+      setComposerMode({ kind: 'normal' });
       revokePendingImages(pendingImagesRef.current);
       setPendingImages([]);
 
@@ -688,10 +1076,14 @@ export function ChatTab({
     }
   };
 
-  const isRunning = runState === 'RUN_STATE_RUNNING' || showOptimistic;
-  const isCancelling = runState === 'RUN_STATE_CANCELLING';
+  const canSaveQueueEdit =
+    composerMode.kind === 'edit-queue' &&
+    !sending &&
+    (draft.trim().length > 0 || Boolean(composerMode.attachments?.length));
   const canSend =
-    !sending && (draft.trim().length > 0 || pendingImages.length > 0);
+    composerMode.kind === 'edit-queue'
+      ? canSaveQueueEdit
+      : !sending && hasDraftContent;
   const optimisticLayout =
     showOptimistic && optimisticPrompt
       ? getUserBubbleLayout({
@@ -800,7 +1192,10 @@ export function ChatTab({
                 key={`${entry.stepIndex}-${entry.role}`}
                 entry={entry}
                 conversationId={conversationId}
+                canEditResend={canEditResend}
                 onOpenImage={setLightboxImage}
+                onCopyText={handleCopyMessage}
+                onEditResend={handleStartEditResend}
               />
             ))
           )}
@@ -871,11 +1266,116 @@ export function ChatTab({
 
       <footer className="composer-wrap">
         <div className="content-container composer-outer">
+          {cancelNotice && (
+            <div className="composer-info-banner" role="status" aria-live="polite">
+              <IconInfo size={14} className="composer-info-icon" />
+              <span className="composer-info-text">{cancelNotice}</span>
+              <button
+                type="button"
+                className="composer-info-close"
+                onClick={() => setCancelNotice(null)}
+                aria-label="关闭提示"
+              >
+                <IconClose size={13} />
+              </button>
+            </div>
+          )}
+
           {sendError && (
             <div className="composer-error" role="alert">
               <IconAlert size={14} />
               <span>{sendError}</span>
             </div>
+          )}
+
+          {queuedItems.length > 0 && !readOnly && (
+            <section className="queue-panel" aria-label="待发送队列">
+              <div className="queue-panel-head">
+                <div className="queue-panel-title-wrap">
+                  <span
+                    className={`live-dot-sm ${queueState.paused ? 'is-warn' : 'is-running'}`}
+                    aria-hidden="true"
+                  />
+                  <span className="queue-panel-title">待发送队列 ({queuedItems.length})</span>
+                  {queueState.paused && <span className="queue-paused-pill">已暂停</span>}
+                </div>
+                <button
+                  type="button"
+                  className="queue-toggle-btn"
+                  onClick={() => void handleToggleQueuePaused()}
+                  disabled={queueControlBusy}
+                >
+                  {queueState.paused ? <IconPlay size={11} /> : <IconPause size={11} />}
+                  <span>{queueState.paused ? '继续发送' : '暂停'}</span>
+                </button>
+              </div>
+
+              {queueState.lastError && (
+                <div className="queue-panel-error" role="alert">
+                  <IconAlert size={12} />
+                  <span>{queueState.lastError}</span>
+                </div>
+              )}
+
+              <ul className="queue-panel-list">
+                {queuedItems.map((item, idx) => {
+                  const isEditingThis =
+                    composerMode.kind === 'edit-queue' && composerMode.itemId === item.id;
+                  const isBusyItem = busyQueueItemId === item.id;
+                  const attachCount = item.attachments?.length ?? 0;
+                  const previewText = item.content.trim() || '仅图片消息';
+                  return (
+                    <li
+                      key={item.id}
+                      className={`queue-item ${isEditingThis ? 'is-editing' : ''}`}
+                    >
+                      <span className="queue-item-index">#{idx + 1}</span>
+                      <div className="queue-item-body">
+                        <span className="queue-item-text">{previewText}</span>
+                        {attachCount > 0 && (
+                          <span className="queue-item-attach">
+                            <IconImage size={11} />
+                            <span>{attachCount}</span>
+                          </span>
+                        )}
+                      </div>
+                      <div className="queue-item-actions">
+                        <button
+                          type="button"
+                          className="queue-action-btn"
+                          onClick={() => handleStartEditQueueItem(item, idx + 1)}
+                          disabled={sending || isBusyItem}
+                          aria-label={`编辑第 ${idx + 1} 条排队消息`}
+                          title="编辑"
+                        >
+                          <IconEdit size={14} />
+                        </button>
+                        <button
+                          type="button"
+                          className="queue-action-btn is-send"
+                          onClick={() => void handleSendQueueItemNow(item.id)}
+                          disabled={sending || Boolean(busyQueueItemId)}
+                          aria-label={`立即发送第 ${idx + 1} 条排队消息`}
+                          title="立即发送"
+                        >
+                          <IconArrowUp size={14} />
+                        </button>
+                        <button
+                          type="button"
+                          className="queue-action-btn is-danger"
+                          onClick={() => void handleDeleteQueueItem(item.id)}
+                          disabled={isBusyItem}
+                          aria-label={`删除第 ${idx + 1} 条排队消息`}
+                          title="删除"
+                        >
+                          <IconTrash size={14} />
+                        </button>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            </section>
           )}
 
           {readOnly ? (
@@ -890,19 +1390,42 @@ export function ChatTab({
             </div>
           ) : (
             <div className="composer-card">
-              <ComposerAttachments
-                items={pendingImages}
-                disabled={sending}
-                statusText={sendStatus}
-                onRemove={handleRemoveImage}
-              />
+              {composerMode.kind !== 'normal' && (
+                <div className="composer-mode-banner" role="status">
+                  <span className="composer-mode-text">
+                    {composerMode.kind === 'edit-queue'
+                      ? `正在编辑第 #${composerMode.index} 条排队消息`
+                      : '正在基于历史消息重新编辑'}
+                  </span>
+                  <button
+                    type="button"
+                    className="composer-mode-cancel"
+                    onClick={handleCancelComposerMode}
+                    disabled={sending}
+                  >
+                    取消
+                  </button>
+                </div>
+              )}
+              {!isEditingQueue && (
+                <ComposerAttachments
+                  items={pendingImages}
+                  disabled={sending}
+                  statusText={sendStatus}
+                  onRemove={handleRemoveImage}
+                />
+              )}
               <textarea
                 ref={textareaRef}
                 className="composer-textarea"
                 placeholder={
-                  pendingImages.length > 0
-                    ? '补充图片说明，或直接发送…'
-                    : '继续发消息给桌面 Antigravity...'
+                  isEditingQueue
+                    ? '修改排队消息内容…'
+                    : isBusy
+                      ? '运行中，输入消息可加入待发队列…'
+                      : pendingImages.length > 0
+                        ? '补充图片说明，或直接发送…'
+                        : '继续发消息给桌面 Antigravity...'
                 }
                 rows={1}
                 value={draft}
@@ -910,13 +1433,19 @@ export function ChatTab({
                 onKeyDown={handleKeyDown}
                 onPaste={handlePaste}
                 disabled={sending}
-                aria-label="追加指令"
+                aria-label={isEditingQueue ? '编辑排队消息' : '追加指令'}
               />
               <div className="composer-toolbar">
                 <div className="ctx-muted-meta">
                   {sendStatus ? (
                     <span className="ctx-muted-status" role="status" aria-live="polite">
                       {sendStatus}
+                    </span>
+                  ) : isEditingQueue ? (
+                    <span className="ctx-muted-status">修改后点击右侧保存</span>
+                  ) : isBusy ? (
+                    <span className="ctx-muted-item">
+                      {isCancelling ? '取消中 · 发送将入队' : '运行中 · 发送将入队'}
                     </span>
                   ) : (
                     <>
@@ -934,19 +1463,77 @@ export function ChatTab({
                       onFilesSelected={handleAddImageFiles}
                     />
                   )}
-                  <button
-                    type="button"
-                    className={`send-circle-btn ${canSend ? 'ready' : ''}`}
-                    onClick={() => void handleSend()}
-                    disabled={!canSend}
-                    aria-label={sendStatus || (sending ? '正在发送消息' : '发送消息')}
-                  >
-                    {sending ? (
-                      <span className="btn-spinner" aria-hidden="true" />
-                    ) : (
-                      <IconArrowUp size={18} strokeWidth={2.5} />
-                    )}
-                  </button>
+                  {isEditingQueue ? (
+                    <button
+                      type="button"
+                      className={`send-circle-btn ${canSend ? 'ready' : ''}`}
+                      onClick={() => void handleSend()}
+                      disabled={!canSend}
+                      aria-label="保存排队消息"
+                      title="保存修改"
+                    >
+                      {sending ? (
+                        <span className="btn-spinner" aria-hidden="true" />
+                      ) : (
+                        <IconCheck size={18} strokeWidth={2.5} />
+                      )}
+                    </button>
+                  ) : sending ? (
+                    <button
+                      type="button"
+                      className="stop-circle-btn"
+                      onClick={() => void handleStop()}
+                      aria-label="中止上传"
+                      title="中止上传"
+                    >
+                      <IconStop size={16} />
+                    </button>
+                  ) : isBusy ? (
+                    <>
+                      {hasDraftContent && (
+                        <button
+                          type="button"
+                          className="send-circle-btn ready is-queue"
+                          onClick={() => void handleSend()}
+                          aria-label="加入待发送队列"
+                          title="加入待发送队列"
+                        >
+                          <IconClock size={17} strokeWidth={2.2} />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="stop-circle-btn"
+                        onClick={() => void handleStop()}
+                        disabled={stopping}
+                        aria-label={stopping ? '正在请求停止' : '停止生成'}
+                        title="停止生成"
+                      >
+                        {stopping ? (
+                          <span className="btn-spinner" aria-hidden="true" />
+                        ) : (
+                          <IconStop size={16} />
+                        )}
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      className={`send-circle-btn ${canSend ? 'ready' : ''} ${
+                        canSend && shouldEnqueue ? 'is-queue' : ''
+                      }`}
+                      onClick={() => void handleSend()}
+                      disabled={!canSend}
+                      aria-label={shouldEnqueue ? '加入待发送队列' : '发送消息'}
+                      title={shouldEnqueue ? '加入待发送队列' : '发送消息'}
+                    >
+                      {shouldEnqueue ? (
+                        <IconClock size={17} strokeWidth={2.2} />
+                      ) : (
+                        <IconArrowUp size={18} strokeWidth={2.5} />
+                      )}
+                    </button>
+                  )}
                 </div>
               </div>
             </div>

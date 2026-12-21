@@ -427,6 +427,45 @@ export interface SendMessageResponse {
   sentAt: string;
 }
 
+export interface QueuedMessage {
+  id: string;
+  conversationId: string;
+  content: string;
+  attachments?: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ConversationQueueState {
+  conversationId: string;
+  items: QueuedMessage[];
+  paused: boolean;
+  lastError?: string | null;
+}
+
+export interface EnqueueMessageRequest {
+  content: string;
+  attachments?: string[];
+}
+
+export interface UpdateQueuedMessageRequest {
+  content: string;
+  attachments?: string[];
+}
+
+export interface UpdateQueueControlRequest {
+  paused?: boolean;
+}
+
+export interface CancelTurnResponse {
+  conversationId: string;
+  cancelled: boolean;
+  runState: ConversationRunState;
+  queuePaused: boolean;
+  queuedCount: number;
+  reason?: string;
+}
+
 // ---------------------------------------------------------------------------
 // Built-in Android APK update contract
 // ---------------------------------------------------------------------------
@@ -488,6 +527,13 @@ export type WsServerEvent =
       updateTime: string;
       title?: string;
       summary?: string;
+    }
+  | {
+      type: 'conversation_queue';
+      conversationId: string;
+      items: QueuedMessage[];
+      paused: boolean;
+      lastError?: string | null;
     }
   | {
       type: 'bridge_settings';

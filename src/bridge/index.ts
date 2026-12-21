@@ -192,6 +192,9 @@ export class BridgeController implements BridgeControlHandler {
     if ((this.httpServer?.getActiveWsCount() ?? 0) > 0) {
       return false;
     }
+    if (this.httpServer?.hasPendingQueues()) {
+      return false;
+    }
     if (!this.listDevices().every((d) => !d.connected)) {
       return false;
     }

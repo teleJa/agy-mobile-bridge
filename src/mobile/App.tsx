@@ -6,6 +6,7 @@ import {
 } from '../shared/protocol.js';
 import type {
   BackendCapabilities,
+  ConversationQueueState,
   ConversationSummary,
   DefaultProjectMode,
   DeviceRecord,
@@ -192,7 +193,8 @@ export function App() {
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
-  const [livePatch, setLivePatch] = useState<LiveTranscriptPatch | null>(null);
+  const [livePatches, setLivePatches] = useState<LiveTranscriptPatch[]>([]);
+  const [liveQueue, setLiveQueue] = useState<ConversationQueueState | null>(null);
   const patchSeqRef = useRef(0);
   const wsRef = useRef<MobileWsClient | null>(null);
 
@@ -541,15 +543,16 @@ export function App() {
         }
         break;
 
-      case 'transcript_entries':
+      case 'transcript_entries': {
         patchSeqRef.current += 1;
-        setLivePatch({
+        const nextPatch: LiveTranscriptPatch = {
           conversationId: evt.conversationId,
           entries: evt.entries,
           runState: evt.runState,
           reset: evt.reset,
           seq: patchSeqRef.current,
-        });
+        };
+        setLivePatches((prev) => [...prev.slice(-49), nextPatch]);
         setConversations((prev) =>
           prev.map((c) =>
             c.id === evt.conversationId
@@ -558,16 +561,18 @@ export function App() {
           ),
         );
         break;
+      }
 
-      case 'conversation_state':
+      case 'conversation_state': {
         patchSeqRef.current += 1;
-        setLivePatch({
+        const nextPatch: LiveTranscriptPatch = {
           conversationId: evt.conversationId,
           runState: evt.runState,
           title: evt.title,
           summary: evt.summary,
           seq: patchSeqRef.current,
-        });
+        };
+        setLivePatches((prev) => [...prev.slice(-49), nextPatch]);
         setConversations((prev) =>
           prev.map((c) =>
             c.id === evt.conversationId
@@ -581,6 +586,16 @@ export function App() {
               : c,
           ),
         );
+        break;
+      }
+
+      case 'conversation_queue':
+        setLiveQueue({
+          conversationId: evt.conversationId,
+          items: evt.items,
+          paused: evt.paused,
+          lastError: evt.lastError ?? null,
+        });
         break;
 
       case 'pong':
@@ -896,7 +911,8 @@ export function App() {
           readOnly={session.readOnly}
           capabilities={session.capabilities}
           wsStatus={wsStatus}
-          livePatch={livePatch}
+          livePatches={livePatches}
+          liveQueue={liveQueue}
           onOpenDrawer={() => openOverlay('drawer')}
           onStartNewChat={handleStartNewChat}
           onReconnectWs={() => wsRef.current?.reconnectNow()}
@@ -904,6 +920,7 @@ export function App() {
           onUpdateSubscriptionCursor={handleUpdateSubscriptionCursor}
           onUnsubscribeConversation={handleUnsubscribeConversation}
           onConversationUpdated={handleConversationUpdated}
+          onNotify={showToast}
         />
       ) : (
         <NewChatView

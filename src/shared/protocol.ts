@@ -99,6 +99,10 @@ export const MOBILE_ROUTES = {
   CONVERSATION_DETAIL: '/api/conversations/:id',
   CONVERSATION_TRANSCRIPT: '/api/conversations/:id/transcript',
   CONVERSATION_MESSAGES: '/api/conversations/:id/messages',
+  CONVERSATION_CANCEL: '/api/conversations/:id/cancel',
+  CONVERSATION_QUEUE: '/api/conversations/:id/queue',
+  CONVERSATION_QUEUE_ITEM: '/api/conversations/:id/queue/:itemId',
+  CONVERSATION_QUEUE_SEND_NOW: '/api/conversations/:id/queue/:itemId/send-now',
   CONVERSATION_ARTIFACTS: '/api/conversations/:id/artifacts',
   CONVERSATION_ARTIFACT_CONTENT: '/api/conversations/:id/artifacts/content',
   CONVERSATION_MEDIA: '/api/conversations/:id/media',
@@ -115,6 +119,14 @@ export const mobileRouteHelpers = {
     `/api/conversations/${encodeURIComponent(id)}/transcript`,
   conversationMessages: (id: string): string =>
     `/api/conversations/${encodeURIComponent(id)}/messages`,
+  conversationCancel: (id: string): string =>
+    `/api/conversations/${encodeURIComponent(id)}/cancel`,
+  conversationQueue: (id: string): string =>
+    `/api/conversations/${encodeURIComponent(id)}/queue`,
+  conversationQueueItem: (id: string, itemId: string): string =>
+    `/api/conversations/${encodeURIComponent(id)}/queue/${encodeURIComponent(itemId)}`,
+  conversationQueueSendNow: (id: string, itemId: string): string =>
+    `/api/conversations/${encodeURIComponent(id)}/queue/${encodeURIComponent(itemId)}/send-now`,
   conversationArtifacts: (id: string): string =>
     `/api/conversations/${encodeURIComponent(id)}/artifacts`,
   conversationArtifactContent: (id: string, relativePath: string): string =>
@@ -171,6 +183,7 @@ export const SECURITY = {
   MAX_MEDIA_BYTES: 20 * 1024 * 1024,
   MAX_UPLOAD_IMAGE_BYTES: 10 * 1024 * 1024,
   MAX_ATTACHMENTS_PER_MESSAGE: 4,
+  MAX_QUEUED_MESSAGES_PER_CONVERSATION: 20,
   AUDIT_MAX_BYTES: 5 * 1024 * 1024,
 } as const;
 

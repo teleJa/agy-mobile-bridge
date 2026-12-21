@@ -31,10 +31,13 @@ import {
   WS_PATH,
 } from '../shared/protocol.js';
 import type {
+  CancelTurnResponse,
+  ConversationQueueState,
   ConversationRunState,
   ConversationSummary,
   CreateConversationRequest,
   DefaultProjectMode,
+  EnqueueMessageRequest,
   MobileApiResponse,
   MobileSettingsResponse,
   MobileUpdateSettingsRequest,
@@ -43,9 +46,12 @@ import type {
   SendMessageRequest,
   SessionMeResponse,
   TransportInfo,
+  UpdateQueueControlRequest,
+  UpdateQueuedMessageRequest,
   WsClientEvent,
   WsServerEvent,
 } from '../shared/types.js';
+import { ConversationQueueManager } from './queue.js';
 import type {
   GetTranscriptOptions,
   ListConversationsOptions,
@@ -118,6 +124,7 @@ export interface MobileHttpServerOptions {
   dataDir?: string;
   mobileUiDir?: string;
   heartbeatIntervalMs?: number;
+  queuePostSendGraceMs?: number;
 }
 
 class HttpRequestError extends Error {
@@ -561,6 +568,9 @@ export function mapBackendError(err: unknown): HttpRequestError {
   if (code === 'INVALID_REQUEST') {
     return new HttpRequestError(400, 'INVALID_REQUEST', message);
   }
+  if (code === 'QUEUE_FULL' || code === 'ITEM_IN_FLIGHT' || code === 'CONFLICT') {
+    return new HttpRequestError(409, code, message);
+  }
 
   // Fallback message heuristics for legacy uncoded backend errors.
   if (
@@ -603,6 +613,7 @@ export class MobileHttpServer {
 
   private readonly server: Server;
   private readonly wss: WebSocketServer;
+  private readonly queueManager: ConversationQueueManager;
   private readonly clients = new Map<WebSocket, ActiveWsClient>();
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private localPort: number | null = null;
@@ -622,6 +633,12 @@ export class MobileHttpServer {
       ? resolve(options.mobileUiDir)
       : resolveDefaultMobileUiDir();
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? WS_HEARTBEAT_INTERVAL_MS;
+    this.queueManager = new ConversationQueueManager({
+      backend: this.backend,
+      isReadOnly: () => this.isReadOnly(),
+      onChange: (state) => this.broadcastQueueState(state),
+      postSendGraceMs: options.queuePostSendGraceMs,
+    });
 
     this.wss = new WebSocketServer({
       noServer: true,
@@ -697,6 +714,32 @@ export class MobileHttpServer {
     return counts;
   }
 
+  hasPendingQueues(): boolean {
+    return this.queueManager.hasPendingQueues();
+  }
+
+  broadcastQueueState(state: ConversationQueueState): void {
+    const payload = JSON.stringify({
+      type: 'conversation_queue',
+      conversationId: state.conversationId,
+      items: state.items,
+      paused: state.paused,
+      lastError: state.lastError ?? null,
+    } satisfies WsServerEvent);
+    for (const client of this.clients.values()) {
+      if (
+        client.ws.readyState === WebSocket.OPEN &&
+        client.subscriptions.has(state.conversationId)
+      ) {
+        try {
+          client.ws.send(payload);
+        } catch {
+          // ignore send errors on closing sockets
+        }
+      }
+    }
+  }
+
   broadcastBridgeSettings(settings: MobileSettingsResponse): void {
     const payload = JSON.stringify({
       type: 'bridge_settings',
@@ -745,6 +788,7 @@ export class MobileHttpServer {
     closeCode: number = WS_CLOSE_CODES.BRIDGE_STOPPING,
     reason = 'Bridge stopping',
   ): Promise<void> {
+    this.queueManager.dispose();
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
@@ -1057,6 +1101,14 @@ export class MobileHttpServer {
           );
           subRecord.unsubscribe = unsub;
           client.subscriptions.set(conversationId, subRecord);
+          const queueSnapshot = this.queueManager.getState(conversationId);
+          this.sendWsEvent(client.ws, {
+            type: 'conversation_queue',
+            conversationId: queueSnapshot.conversationId,
+            items: queueSnapshot.items,
+            paused: queueSnapshot.paused,
+            lastError: queueSnapshot.lastError ?? null,
+          });
         } catch (err) {
           this.sendWsEvent(client.ws, {
             type: 'error',
@@ -1700,6 +1752,214 @@ export class MobileHttpServer {
       });
       sendJson(res, 201, { ok: true, data: created }, transport);
       return;
+    }
+
+    // Queue & cancel routes under /api/conversations/:id/...
+    const cancelMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/cancel$/);
+    if (cancelMatch && method === 'POST') {
+      if (this.isReadOnly()) {
+        sendJson(
+          res,
+          403,
+          { ok: false, error: 'Bridge is in read-only mode', code: 'READ_ONLY' },
+          transport,
+        );
+        return;
+      }
+      const conversationId = safeDecodeSegment(cancelMatch[1] ?? '');
+      const queueState = this.queueManager.pauseForStop(conversationId);
+      const queuedCount = queueState.items.length;
+      const queuePaused = queuedCount > 0 && queueState.paused;
+
+      if (this.backend.capabilities.cancelTurn && this.backend.cancelTurn) {
+        await this.backend.cancelTurn(conversationId);
+        this.auth.audit.log('turn_cancelled', {
+          deviceId: session.device.deviceId,
+          conversationId,
+          queuePaused,
+          queuedCount,
+        });
+        const data: CancelTurnResponse = {
+          conversationId,
+          cancelled: true,
+          runState: 'RUN_STATE_CANCELLING',
+          queuePaused,
+          queuedCount,
+        };
+        sendJson(res, 200, { ok: true, data }, transport);
+        return;
+      }
+
+      const conv = await this.backend.getConversation(conversationId).catch(() => null);
+      this.auth.audit.log('turn_cancel_unsupported', {
+        deviceId: session.device.deviceId,
+        conversationId,
+        queuePaused,
+        queuedCount,
+      });
+      const data: CancelTurnResponse = {
+        conversationId,
+        cancelled: false,
+        runState: conv?.runState ?? 'RUN_STATE_UNKNOWN',
+        queuePaused,
+        queuedCount,
+        reason: 'DESKTOP_CANCEL_UNSUPPORTED',
+      };
+      sendJson(res, 200, { ok: true, data }, transport);
+      return;
+    }
+
+    const queueSendNowMatch = pathname.match(
+      /^\/api\/conversations\/([^/]+)\/queue\/([^/]+)\/send-now$/,
+    );
+    if (queueSendNowMatch && method === 'POST') {
+      if (this.isReadOnly()) {
+        sendJson(
+          res,
+          403,
+          { ok: false, error: 'Bridge is in read-only mode', code: 'READ_ONLY' },
+          transport,
+        );
+        return;
+      }
+      const conversationId = safeDecodeSegment(queueSendNowMatch[1] ?? '');
+      const itemId = safeDecodeSegment(queueSendNowMatch[2] ?? '');
+      const result = await this.queueManager.sendNow(conversationId, itemId);
+      this.auth.audit.log('queued_message_sent_now', {
+        deviceId: session.device.deviceId,
+        conversationId,
+        itemId,
+      });
+      sendJson(res, 200, { ok: true, data: result }, transport);
+      return;
+    }
+
+    const queueItemMatch = pathname.match(
+      /^\/api\/conversations\/([^/]+)\/queue\/([^/]+)$/,
+    );
+    if (queueItemMatch) {
+      const conversationId = safeDecodeSegment(queueItemMatch[1] ?? '');
+      const itemId = safeDecodeSegment(queueItemMatch[2] ?? '');
+
+      if (method === 'PATCH') {
+        if (this.isReadOnly()) {
+          sendJson(
+            res,
+            403,
+            { ok: false, error: 'Bridge is in read-only mode', code: 'READ_ONLY' },
+            transport,
+          );
+          return;
+        }
+        const body = (await readJsonBody(
+          req,
+          SECURITY.MAX_HTTP_BODY_BYTES,
+        )) as Partial<UpdateQueuedMessageRequest>;
+        const state = this.queueManager.updateItem(conversationId, itemId, {
+          content: typeof body.content === 'string' ? body.content : '',
+          ...(body.attachments !== undefined ? { attachments: body.attachments } : {}),
+        });
+        this.auth.audit.log('queued_message_updated', {
+          deviceId: session.device.deviceId,
+          conversationId,
+          itemId,
+        });
+        sendJson(res, 200, { ok: true, data: state }, transport);
+        return;
+      }
+
+      if (method === 'DELETE') {
+        if (this.isReadOnly()) {
+          sendJson(
+            res,
+            403,
+            { ok: false, error: 'Bridge is in read-only mode', code: 'READ_ONLY' },
+            transport,
+          );
+          return;
+        }
+        const state = this.queueManager.deleteItem(conversationId, itemId);
+        this.auth.audit.log('queued_message_deleted', {
+          deviceId: session.device.deviceId,
+          conversationId,
+          itemId,
+        });
+        sendJson(res, 200, { ok: true, data: state }, transport);
+        return;
+      }
+    }
+
+    const queueMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/queue$/);
+    if (queueMatch) {
+      const conversationId = safeDecodeSegment(queueMatch[1] ?? '');
+
+      if (method === 'GET') {
+        const state = this.queueManager.getState(conversationId);
+        sendJson(res, 200, { ok: true, data: state }, transport);
+        return;
+      }
+
+      if (method === 'POST') {
+        if (this.isReadOnly()) {
+          sendJson(
+            res,
+            403,
+            { ok: false, error: 'Bridge is in read-only mode', code: 'READ_ONLY' },
+            transport,
+          );
+          return;
+        }
+        const body = (await readJsonBody(
+          req,
+          SECURITY.MAX_HTTP_BODY_BYTES,
+        )) as Partial<EnqueueMessageRequest>;
+        const result = await this.queueManager.enqueue(conversationId, {
+          content: typeof body.content === 'string' ? body.content : '',
+          ...(body.attachments !== undefined ? { attachments: body.attachments } : {}),
+        });
+        this.auth.audit.log('message_queued', {
+          deviceId: session.device.deviceId,
+          conversationId,
+          itemId: result.item.id,
+          contentLength: result.item.content.length,
+          attachmentCount: result.item.attachments?.length ?? 0,
+        });
+        sendJson(res, 201, { ok: true, data: result }, transport);
+        return;
+      }
+
+      if (method === 'PATCH') {
+        if (this.isReadOnly()) {
+          sendJson(
+            res,
+            403,
+            { ok: false, error: 'Bridge is in read-only mode', code: 'READ_ONLY' },
+            transport,
+          );
+          return;
+        }
+        const body = (await readJsonBody(
+          req,
+          SECURITY.MAX_HTTP_BODY_BYTES,
+        )) as Partial<UpdateQueueControlRequest>;
+        if (typeof body.paused !== 'boolean') {
+          sendJson(
+            res,
+            400,
+            { ok: false, error: 'paused boolean is required', code: 'INVALID_ARGUMENT' },
+            transport,
+          );
+          return;
+        }
+        const state = this.queueManager.setPaused(conversationId, body.paused);
+        this.auth.audit.log('queue_control_updated', {
+          deviceId: session.device.deviceId,
+          conversationId,
+          paused: body.paused,
+        });
+        sendJson(res, 200, { ok: true, data: state }, transport);
+        return;
+      }
     }
 
     // Dynamic routes under /api/conversations/:id/...
