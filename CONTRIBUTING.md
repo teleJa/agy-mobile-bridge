@@ -91,8 +91,8 @@ Common options:
 # Uses AGY_KEYSTORE_* env vars if set, or creates ~/.agy-mobile-signing/agy-mobile-release.p12
 ./android/scripts/build-local.sh \
   --persistent-signing \
-  --version-code 14 \
-  --version-name 0.8.3 \
+  --version-code 15 \
+  --version-name 0.8.4 \
   --notes "Your release notes" \
   --publish
 
