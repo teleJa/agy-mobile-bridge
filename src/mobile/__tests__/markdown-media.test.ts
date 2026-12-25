@@ -4,6 +4,7 @@ import { mobileRouteHelpers } from '../../shared/protocol.js';
 import {
   extractImageLabel,
   resolveImageSrc,
+  resolveInlineCodeImagePath,
   resolveLocalImageLink,
 } from '../components/MarkdownView.js';
 
@@ -126,5 +127,32 @@ describe('extractImageLabel', () => {
       'sample preview.png',
     );
     assert.equal(extractImageLabel('data:image/png;base64,AAAA'), '图片');
+  });
+});
+
+describe('MarkdownView inline code local image path helper (resolveInlineCodeImagePath)', () => {
+  const convId = 'conv-code-789';
+
+  it('resolves explicit absolute local image paths in inline code spans', () => {
+    assert.equal(
+      resolveInlineCodeImagePath('/Users/demo/Downloads/showcase.jpg', convId),
+      mobileRouteHelpers.conversationMedia(convId, '/Users/demo/Downloads/showcase.jpg'),
+    );
+    assert.equal(
+      resolveInlineCodeImagePath('file:///Users/demo/shot.png', convId),
+      mobileRouteHelpers.conversationMedia(convId, 'file:///Users/demo/shot.png'),
+    );
+    assert.equal(
+      resolveInlineCodeImagePath('C:\\Users\\demo\\shot.webp', convId),
+      mobileRouteHelpers.conversationMedia(convId, 'C:\\Users\\demo\\shot.webp'),
+    );
+  });
+
+  it('ignores relative filenames, non-image paths, URLs, and multi-line snippets', () => {
+    assert.equal(resolveInlineCodeImagePath('shot.png', convId), null);
+    assert.equal(resolveInlineCodeImagePath('/Users/demo/notes.md', convId), null);
+    assert.equal(resolveInlineCodeImagePath('https://example.com/a.png', convId), null);
+    assert.equal(resolveInlineCodeImagePath('/Users/demo/a.png\n/Users/demo/b.png', convId), null);
+    assert.equal(resolveInlineCodeImagePath('/Users/demo/a.png'), null);
   });
 });

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { mobileRouteHelpers } from '../../shared/protocol.js';
 import type { ArtifactContent, ArtifactSummary } from '../../shared/types.js';
 import {
   getFriendlyErrorMessage,
@@ -37,6 +38,8 @@ export function ArtifactsTab({ conversationId, onCountChange }: ArtifactsTabProp
   const [detail, setDetail] = useState<ArtifactContent | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
+  const [imageFailed, setImageFailed] = useState(false);
+  const [imageRetrySeq, setImageRetrySeq] = useState(0);
   const [showRaw, setShowRaw] = useState(false);
   const [copied, setCopied] = useState(false);
   const [lightboxImage, setLightboxImage] = useState<LightboxImage | null>(null);
@@ -68,10 +71,19 @@ export function ArtifactsTab({ conversationId, onCountChange }: ArtifactsTabProp
     setSelected(item);
     setDetail(null);
     setDetailError(null);
-    setDetailLoading(true);
+    setImageFailed(false);
+    setImageRetrySeq(0);
     setShowRaw(false);
     setCopied(false);
 
+    // Stream image artifacts directly via /media instead of base64 JSON so
+    // high-res screenshots (>2MB) load fast and stay within the 20MB media limit.
+    if (item.isImage) {
+      setDetailLoading(false);
+      return;
+    }
+
+    setDetailLoading(true);
     try {
       const content = await readArtifactContent(conversationId, item.relativePath);
       setDetail(content);
@@ -94,7 +106,9 @@ export function ArtifactsTab({ conversationId, onCountChange }: ArtifactsTabProp
   if (selected) {
     const isImage = detail ? detail.artifact.isImage : selected.isImage;
     const isMarkdown = detail ? detail.artifact.isMarkdown : selected.isMarkdown;
-    const mime = detail?.artifact.mimeType || selected.mimeType || 'image/png';
+    const imageMediaUrl = isImage
+      ? mobileRouteHelpers.conversationMedia(conversationId, selected.relativePath)
+      : '';
 
     return (
       <div className="main-scroll">
@@ -144,7 +158,49 @@ export function ArtifactsTab({ conversationId, onCountChange }: ArtifactsTabProp
             </div>
           </div>
 
-          {detailLoading ? (
+          {isImage ? (
+            imageFailed ? (
+              <div className="notice-box notice-danger" role="alert">
+                <IconAlert size={16} className="notice-icon" />
+                <div className="notice-content">
+                  <div className="notice-desc">图片加载失败，文件可能已移除或暂时不可访问。</div>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => {
+                    setImageFailed(false);
+                    setImageRetrySeq((n) => n + 1);
+                  }}
+                >
+                  重试
+                </button>
+              </div>
+            ) : (
+              <div className="artifact-image-frame">
+                <button
+                  type="button"
+                  className="artifact-image-btn"
+                  onClick={() =>
+                    setLightboxImage({
+                      src: imageMediaUrl,
+                      alt: selected.name,
+                      caption: selected.name,
+                    })
+                  }
+                  aria-label={`查看大图：${selected.name}`}
+                >
+                  <img
+                    key={`${imageMediaUrl}#${imageRetrySeq}`}
+                    src={imageMediaUrl}
+                    alt={selected.name}
+                    className="artifact-image"
+                    onError={() => setImageFailed(true)}
+                  />
+                </button>
+              </div>
+            )
+          ) : detailLoading ? (
             <div className="center-loading" role="status">
               <div className="spinner" />
               <span>正在读取产出物…</span>
@@ -164,28 +220,7 @@ export function ArtifactsTab({ conversationId, onCountChange }: ArtifactsTabProp
               </button>
             </div>
           ) : detail ? (
-            isImage && detail.encoding === 'base64' ? (
-              <div className="artifact-image-frame">
-                <button
-                  type="button"
-                  className="artifact-image-btn"
-                  onClick={() =>
-                    setLightboxImage({
-                      src: `data:${mime};base64,${detail.content}`,
-                      alt: selected.name,
-                      caption: selected.name,
-                    })
-                  }
-                  aria-label={`查看大图：${selected.name}`}
-                >
-                  <img
-                    src={`data:${mime};base64,${detail.content}`}
-                    alt={selected.name}
-                    className="artifact-image"
-                  />
-                </button>
-              </div>
-            ) : isMarkdown && !showRaw && detail.encoding === 'utf8' ? (
+            isMarkdown && !showRaw && detail.encoding === 'utf8' ? (
               <div className="artifact-markdown-card">
                 <MarkdownView
                   content={detail.content}

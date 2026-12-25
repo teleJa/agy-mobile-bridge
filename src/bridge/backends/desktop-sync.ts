@@ -77,7 +77,9 @@ const SUBAGENT_CONCURRENCY = 12;
 const LIST_CONVERSATIONS_LS_FALLBACK_LIMIT = 3;
 const LIST_CONVERSATIONS_LS_FALLBACK_WINDOW_MS = 15 * 60 * 1000;
 const MAX_TRANSCRIPT_SCAN_BYTES = 16 * 1024 * 1024;
+const MAX_FULL_TRANSCRIPT_MEDIA_SCAN_BYTES = 32 * 1024 * 1024;
 const MAX_SUBAGENT_CACHE_ENTRIES = 200;
+const MAX_REFERENCED_MEDIA_CACHE_ENTRIES = 100;
 const AGENTAPI_TIMEOUT_MS = 30_000;
 const GIT_TIMEOUT_MS = 10_000;
 
@@ -505,6 +507,100 @@ export const MEDIA_IMAGE_MIME_BY_EXT: Record<string, string> = {
   '.avif': 'image/avif',
   '.svg': 'image/svg+xml',
 };
+
+const MD_LINK_OR_IMAGE_RE = /!?\[[^\]]*\]\(([^)\r\n]+)\)/g;
+const BACKTICK_PATH_RE = /`([^`\r\n]+)`/g;
+const FILE_URL_IMAGE_RE =
+  /file:\/\/[^\s"'`<>)\]]+\.(?:png|jpe?g|webp|gif|bmp|ico|avif|svg)(?:[?#][^\s"'`<>)\]]*)?/gi;
+const ABS_LOCAL_IMAGE_RE =
+  /(?:^|[\s"'`([<,=：（）【】「」、，；])((?:\/[^/\s"'`<>)\]]|[A-Za-z]:[\\/])[^\s"'`<>)\]]*\.(?:png|jpe?g|webp|gif|bmp|ico|avif|svg))/gi;
+
+function normalizeExtractedLocalImagePath(rawCandidate: string): string[] {
+  let cleaned = String(rawCandidate ?? '').trim();
+  if (!cleaned) return [];
+  if (cleaned.startsWith('<') && cleaned.endsWith('>')) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  // Strip optional Markdown link title (`url "title"` or `url 'title'`) when present
+  const titleSplit = /\s+["'][^"']*["']$/.exec(cleaned);
+  if (titleSplit) {
+    cleaned = cleaned.slice(0, titleSplit.index).trim();
+  }
+  cleaned = cleaned.replace(/[?#].*$/, '').trim();
+  if (!cleaned || cleaned.includes('\0')) return [];
+
+  const results: string[] = [];
+  if (/^file:/i.test(cleaned)) {
+    try {
+      const localPath = fileURLToPath(cleaned);
+      if (localPath && !localPath.includes('\0') && getMediaMimeType(localPath)) {
+        results.push(localPath);
+      }
+    } catch {
+      // Ignore malformed file URL
+    }
+    return results;
+  }
+
+  if (
+    !cleaned.startsWith('//') &&
+    (cleaned.startsWith('/') || cleaned.startsWith('\\') || /^[A-Za-z]:[\\/]/.test(cleaned))
+  ) {
+    if (getMediaMimeType(cleaned)) {
+      results.push(cleaned);
+    }
+    if (cleaned.includes('%')) {
+      try {
+        const decoded = decodeURIComponent(cleaned);
+        if (decoded && decoded !== cleaned && !decoded.includes('\0') && getMediaMimeType(decoded)) {
+          results.push(decoded);
+        }
+      } catch {
+        // Ignore invalid percent encoding
+      }
+    }
+  }
+  return results;
+}
+
+/**
+ * Extracts explicit absolute local image paths referenced inside a conversation
+ * transcript or Markdown artifact so `readMedia` can safely allow viewing images
+ * explicitly shared by the agent outside `brain/` / `projectRoots` without
+ * opening arbitrary filesystem reads.
+ */
+export function extractReferencedLocalImagePathsFromText(text: string): string[] {
+  if (!text) return [];
+  const found = new Set<string>();
+  const addCandidate = (raw: string): void => {
+    for (const p of normalizeExtractedLocalImagePath(raw)) {
+      found.add(p);
+    }
+  };
+
+  MD_LINK_OR_IMAGE_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = MD_LINK_OR_IMAGE_RE.exec(text)) !== null) {
+    if (match[1]) addCandidate(match[1]);
+  }
+
+  BACKTICK_PATH_RE.lastIndex = 0;
+  while ((match = BACKTICK_PATH_RE.exec(text)) !== null) {
+    if (match[1]) addCandidate(match[1]);
+  }
+
+  FILE_URL_IMAGE_RE.lastIndex = 0;
+  while ((match = FILE_URL_IMAGE_RE.exec(text)) !== null) {
+    if (match[0]) addCandidate(match[0]);
+  }
+
+  ABS_LOCAL_IMAGE_RE.lastIndex = 0;
+  while ((match = ABS_LOCAL_IMAGE_RE.exec(text)) !== null) {
+    if (match[1]) addCandidate(match[1]);
+  }
+
+  return Array.from(found);
+}
 
 export function getMediaMimeType(filePath: string): string | null {
   const ext = extname(filePath).toLowerCase();
@@ -1019,6 +1115,7 @@ export function createDesktopSyncBackend(options: DesktopSyncOptions = {}): Sess
     { mtimeMs: number; size: number; childIds: string[] }
   >();
   const lsChildrenCache = new Map<string, { fetchedAt: number; childIds: string[] }>();
+  const referencedMediaCache = new Map<string, { signature: string; paths: Set<string> }>();
 
   function getBrainDir(conversationId: string): string {
     const safeId = assertSafeId(conversationId, 'conversationId');
@@ -2253,6 +2350,161 @@ export function createDesktopSyncBackend(options: DesktopSyncOptions = {}): Sess
     };
   }
 
+  function getConversationReferencedMediaPaths(safeConvId: string): Set<string> {
+    const brainDir = getBrainDir(safeConvId);
+    const { compactPath, fullPath } = getTranscriptPaths(safeConvId);
+
+    const filesToScan: Array<{ path: string; kind: 'jsonl' | 'text'; maxBytes: number }> = [];
+    const sigParts: string[] = [];
+
+    const addFileIfPresent = (
+      filePath: string,
+      kind: 'jsonl' | 'text',
+      maxBytes: number,
+    ): void => {
+      if (!existsSync(filePath)) return;
+      try {
+        const st = statSync(filePath);
+        if (!st.isFile() || st.size > maxBytes) return;
+        sigParts.push(`${filePath}:${st.mtimeMs}:${st.size}`);
+        filesToScan.push({ path: filePath, kind, maxBytes });
+      } catch {
+        // Ignore unreadable file
+      }
+    };
+
+    addFileIfPresent(compactPath, 'jsonl', MAX_TRANSCRIPT_SCAN_BYTES);
+    addFileIfPresent(fullPath, 'jsonl', MAX_FULL_TRANSCRIPT_MEDIA_SCAN_BYTES);
+
+    // Also include Markdown artifacts under brain/<convId> (excluding hidden dirs & scratch)
+    if (existsSync(brainDir)) {
+      let realBase = '';
+      try {
+        realBase = realpathSync(brainDir);
+      } catch {
+        realBase = '';
+      }
+      if (realBase) {
+        const basePrefix = realBase.endsWith(sep) ? realBase : `${realBase}${sep}`;
+        const walkMd = (dir: string, depth: number): void => {
+          if (depth > MAX_ARTIFACT_WALK_DEPTH) return;
+          let entries;
+          try {
+            entries = readdirSync(dir, { withFileTypes: true });
+          } catch {
+            return;
+          }
+          for (const entry of entries) {
+            if (entry.name.startsWith('.') || entry.name === 'scratch') continue;
+            const full = join(dir, entry.name);
+            let realFull: string;
+            try {
+              realFull = realpathSync(full);
+            } catch {
+              continue;
+            }
+            if (!realFull.startsWith(basePrefix)) continue;
+            try {
+              const st = statSync(realFull);
+              if (st.isDirectory()) {
+                walkMd(realFull, depth + 1);
+              } else if (st.isFile() && /\.(?:md|markdown)$/i.test(entry.name)) {
+                addFileIfPresent(realFull, 'text', SECURITY.MAX_ARTIFACT_BYTES);
+              }
+            } catch {
+              continue;
+            }
+          }
+        };
+        walkMd(realBase, 0);
+      }
+    }
+
+    const signature = sigParts.join('|');
+    const cached = referencedMediaCache.get(safeConvId);
+    if (cached && cached.signature === signature) {
+      return cached.paths;
+    }
+
+    const canonicalPaths = new Set<string>();
+    const collectFromText = (text: string): void => {
+      for (const extracted of extractReferencedLocalImagePathsFromText(text)) {
+        try {
+          canonicalPaths.add(resolvePathCanonical(extracted));
+        } catch {
+          // Ignore unresolvable path
+        }
+      }
+    };
+
+    for (const file of filesToScan) {
+      let rawText: string;
+      try {
+        rawText = readFileSync(file.path, 'utf8');
+      } catch {
+        continue;
+      }
+      if (file.kind === 'jsonl') {
+        for (const line of rawText.split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          try {
+            const obj = JSON.parse(trimmed) as Record<string, unknown>;
+            if (typeof obj.content === 'string') {
+              collectFromText(obj.content);
+            }
+          } catch {
+            // Fall back to scanning malformed/partial line text
+            collectFromText(trimmed);
+          }
+        }
+      } else {
+        collectFromText(rawText);
+      }
+    }
+
+    setBoundedMapEntry(
+      referencedMediaCache,
+      safeConvId,
+      { signature, paths: canonicalPaths },
+      MAX_REFERENCED_MEDIA_CACHE_ENTRIES,
+    );
+    return canonicalPaths;
+  }
+
+  function validateAndBuildReferencedMediaResult(
+    candidatePath: string,
+    expectedCanonical: string,
+  ): MediaFileResult {
+    if (!existsSync(candidatePath)) {
+      throw createCodedError('NOT_FOUND', 'Media file not found');
+    }
+    const realTarget = realpathSync(candidatePath);
+    if (realTarget !== expectedCanonical) {
+      throw createCodedError('FORBIDDEN', 'Media symlink escapes referenced file');
+    }
+    const mimeType = getMediaMimeType(realTarget);
+    if (!mimeType) {
+      throw createCodedError('FORBIDDEN', 'Only image files are allowed');
+    }
+    const st = statSync(realTarget);
+    if (!st.isFile()) {
+      throw createCodedError('FORBIDDEN', 'Media path is not a regular file');
+    }
+    if (st.size > SECURITY.MAX_MEDIA_BYTES) {
+      throw createCodedError(
+        'PAYLOAD_TOO_LARGE',
+        `Media file exceeds maximum size of ${SECURITY.MAX_MEDIA_BYTES} bytes`,
+      );
+    }
+    return {
+      filePath: realTarget,
+      mimeType,
+      sizeBytes: st.size,
+      fileName: basename(realTarget),
+    };
+  }
+
   async function readMedia(conversationId: string, src: string): Promise<MediaFileResult> {
     const safeId = assertSafeId(conversationId, 'conversationId');
     const rawSrc = String(src ?? '').trim();
@@ -2272,6 +2524,9 @@ export function createDesktopSyncBackend(options: DesktopSyncOptions = {}): Sess
       } catch {
         throw createCodedError('FORBIDDEN', 'Invalid or disallowed file URL');
       }
+    } else if (/^[a-zA-Z]:[\\/]/.test(rawSrc)) {
+      isAbsoluteInput = true;
+      parsedPath = rawSrc;
     } else if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rawSrc)) {
       throw createCodedError('FORBIDDEN', 'Non-local media schemes are not allowed');
     } else if (rawSrc.startsWith('/') || rawSrc.startsWith('\\')) {
@@ -2309,10 +2564,19 @@ export function createDesktopSyncBackend(options: DesktopSyncOptions = {}): Sess
 
       const projectRoots = await getConversationProjectFolderRoots(safeId);
       const allowedRoots = [realBrainRoot, ...projectRoots];
-      if (!allowedRoots.some((root) => isStrictlyInside(canonical, root))) {
-        throw createCodedError('FORBIDDEN', 'Media path is outside allowed directories');
+      if (allowedRoots.some((root) => isStrictlyInside(canonical, root))) {
+        return validateAndBuildMediaResult(candidatePath, allowedRoots);
       }
-      return validateAndBuildMediaResult(candidatePath, allowedRoots);
+
+      // Allow viewing local images explicitly referenced in this conversation's
+      // transcript or Markdown artifacts (e.g., ~/Downloads, /tmp, worktrees),
+      // while still blocking arbitrary unreferenced filesystem paths.
+      const referencedPaths = getConversationReferencedMediaPaths(safeId);
+      if (referencedPaths.has(canonical)) {
+        return validateAndBuildReferencedMediaResult(candidatePath, canonical);
+      }
+
+      throw createCodedError('FORBIDDEN', 'Media path is outside allowed directories');
     }
 
     // Relative media path

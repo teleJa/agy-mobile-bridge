@@ -144,6 +144,32 @@ export function resolveLocalImageLink(
   return mobileRouteHelpers.conversationMedia(convId, srcWithoutFragment);
 }
 
+/**
+ * Resolves an inline code span (e.g. `` `/Users/demo/.../shot.png` ``) into a
+ * clickable bridge media URL when it is an explicit absolute local image path.
+ */
+export function resolveInlineCodeImagePath(
+  rawText: string,
+  conversationId?: string,
+): string | null {
+  if (!rawText || /[\r\n]/.test(rawText)) return null;
+  const cleaned = stripControlChars(rawText);
+  const convId = conversationId?.trim();
+  if (!cleaned || !convId) return null;
+  if (
+    !cleaned.startsWith('/') &&
+    !/^file:\/\//i.test(cleaned) &&
+    !WINDOWS_DRIVE_RE.test(cleaned)
+  ) {
+    return null;
+  }
+  if (!IMAGE_EXT_RE.test(cleaned)) {
+    return null;
+  }
+  const srcWithoutFragment = cleaned.replace(/[?#].*$/, '');
+  return mobileRouteHelpers.conversationMedia(convId, srcWithoutFragment);
+}
+
 export function extractImageLabel(rawHref: string, fallbackAlt?: string): string {
   const alt = (fallbackAlt || '').trim();
   if (alt) return alt;
@@ -328,6 +354,30 @@ function renderInlineTokens(
       }
       case 'codespan': {
         const t = token as Tokens.Codespan;
+        if (!ctx.insideAnchor) {
+          const codeImageSrc = resolveInlineCodeImagePath(t.text, ctx.conversationId);
+          if (codeImageSrc) {
+            const imgLabel = extractImageLabel(t.text);
+            return (
+              <button
+                key={key}
+                type="button"
+                className="md-image-link"
+                title={t.text}
+                onClick={() =>
+                  ctx.onOpenImage({
+                    src: codeImageSrc,
+                    alt: imgLabel,
+                    caption: imgLabel,
+                  })
+                }
+              >
+                <IconImage size={13} />
+                <span>{imgLabel}</span>
+              </button>
+            );
+          }
+        }
         return (
           <code key={key} className="md-inline-code">
             {t.text}

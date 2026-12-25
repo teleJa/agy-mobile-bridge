@@ -24,6 +24,7 @@ import {
   DESKTOP_SYNC_CAPABILITIES,
   detectUploadedImageType,
   extractMobileAttachedImages,
+  extractReferencedLocalImagePathsFromText,
   extractUploadedImages,
   parseTranscriptJsonl,
   parseTranscriptLine,
@@ -1556,6 +1557,110 @@ describe('DesktopSyncBackend subagent-aware runState aggregation', () => {
     } finally {
       unsubscribe();
       await backend.dispose?.();
+    }
+  });
+});
+
+describe('DesktopSyncBackend conversation-referenced external local images', () => {
+  it('extracts file://, Markdown, and backticked local image paths while ignoring non-images', () => {
+    const sample = [
+      '对比试镜板：[route2_real_candidates_abc.jpg](file:///Users/demo/Downloads/quark-relay/route2%20real.jpg)',
+      '嵌入图：![shot](/tmp/verify/out-shot.png "title")',
+      '反引号路径：`/var/tmp/qa/preview.webp` 和 `/Users/demo/notes.md`',
+      '普通文本：/Users/demo/Desktop/final_card.jpg 与 https://example.com/a.png',
+    ].join('\n');
+
+    const extracted = extractReferencedLocalImagePathsFromText(sample);
+    assert.ok(extracted.includes('/Users/demo/Downloads/quark-relay/route2 real.jpg'));
+    assert.ok(extracted.includes('/tmp/verify/out-shot.png'));
+    assert.ok(extracted.includes('/var/tmp/qa/preview.webp'));
+    assert.ok(extracted.includes('/Users/demo/Desktop/final_card.jpg'));
+    assert.equal(extracted.some((p) => p.endsWith('notes.md')), false);
+    assert.equal(extracted.some((p) => p.includes('example.com')), false);
+  });
+
+  it('allows readMedia for external images explicitly referenced in transcript or markdown artifacts, while blocking unreferenced siblings and other conversations', async () => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'agy-ref-media-test-'));
+    const appDataDir = join(tmpRoot, 'antigravity');
+    const configDir = join(tmpRoot, 'config');
+    const externalDir = join(tmpRoot, 'downloads', 'showcase');
+    const convA = 'conv-ref-a-001';
+    const convB = 'conv-ref-b-002';
+
+    mkdirSync(join(appDataDir, 'brain', convA, '.system_generated', 'logs'), { recursive: true });
+    mkdirSync(join(appDataDir, 'brain', convB, '.system_generated', 'logs'), { recursive: true });
+    mkdirSync(externalDir, { recursive: true });
+
+    const referencedJpg = join(externalDir, 'route2 candidates abc.jpg');
+    const artifactRefPng = join(externalDir, 'artifact-linked.png');
+    const unreferencedSibling = join(externalDir, 'private-sibling.jpg');
+    const referencedNonImage = join(externalDir, 'secret.txt');
+
+    writeFileSync(referencedJpg, Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]));
+    writeFileSync(artifactRefPng, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    writeFileSync(unreferencedSibling, Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]));
+    writeFileSync(referencedNonImage, 'do not leak');
+
+    // Conversation A references referencedJpg in transcript.jsonl and artifactRefPng in report.md
+    writeFileSync(
+      join(appDataDir, 'brain', convA, '.system_generated', 'logs', 'transcript.jsonl'),
+      JSON.stringify({
+        step_index: 0,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-25T10:00:00Z',
+        content: `对比图：[showcase](${pathToFileURL(referencedJpg).toString()}) 与 [note](${pathToFileURL(referencedNonImage).toString()})`,
+      }) + '\n',
+    );
+    writeFileSync(
+      join(appDataDir, 'brain', convA, 'report.md'),
+      `# Report\n\n![Artifact Shot](${artifactRefPng})\n`,
+    );
+    writeFileSync(
+      join(appDataDir, 'brain', convB, '.system_generated', 'logs', 'transcript.jsonl'),
+      JSON.stringify({
+        step_index: 0,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-25T10:00:00Z',
+        content: 'No external images here.',
+      }) + '\n',
+    );
+
+    const backend = createDesktopSyncBackend({ appDataDir, configDir });
+    try {
+      // 1. Transcript-referenced external file:// image succeeds for convA
+      const fromFileUrl = await backend.readMedia(convA, pathToFileURL(referencedJpg).toString());
+      assert.equal(fromFileUrl.mimeType, 'image/jpeg');
+      assert.equal(fromFileUrl.fileName, 'route2 candidates abc.jpg');
+
+      // 2. Artifact-referenced external absolute image succeeds for convA
+      const fromArtifactRef = await backend.readMedia(convA, artifactRefPng);
+      assert.equal(fromArtifactRef.mimeType, 'image/png');
+      assert.equal(fromArtifactRef.fileName, 'artifact-linked.png');
+
+      // 3. Unreferenced sibling image in the SAME directory stays FORBIDDEN
+      await assert.rejects(
+        () => backend.readMedia(convA, unreferencedSibling),
+        (err: unknown) => (err as { code?: string }).code === 'FORBIDDEN',
+      );
+
+      // 4. Non-image referenced in transcript stays FORBIDDEN
+      await assert.rejects(
+        () => backend.readMedia(convA, referencedNonImage),
+        (err: unknown) => (err as { code?: string }).code === 'FORBIDDEN',
+      );
+
+      // 5. Cross-conversation isolation: convB cannot read convA's referenced external image
+      await assert.rejects(
+        () => backend.readMedia(convB, pathToFileURL(referencedJpg).toString()),
+        (err: unknown) => (err as { code?: string }).code === 'FORBIDDEN',
+      );
+    } finally {
+      await backend.dispose?.();
+      rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
 });
