@@ -5,7 +5,7 @@
 [![CI](https://github.com/teleJa/agy-mobile-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/teleJa/agy-mobile-bridge/actions/workflows/ci.yml)
 [![Release APK](https://github.com/teleJa/agy-mobile-bridge/actions/workflows/release-apk.yml/badge.svg)](https://github.com/teleJa/agy-mobile-bridge/actions/workflows/release-apk.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-[![Version](https://img.shields.io/badge/version-v0.8.2-brightgreen.svg)](https://github.com/teleJa/agy-mobile-bridge/releases)
+[![Version](https://img.shields.io/badge/version-v0.8.3-brightgreen.svg)](https://github.com/teleJa/agy-mobile-bridge/releases)
 
 **Antigravity Mobile Connect（`agy-mobile-bridge`）** 是一款面向 **Google Antigravity（Antigravity 2.0）** 的开源、自托管手机远程控制桥接工具。它基于官方 **Antigravity Plugin Sidecar + MCP App** 规范构建，配套内置用户态 Go `tsnet` 的原生 **Android 客户端**（不占用手机系统 VPN 槽位、免装外部 Tailscale App 与 Google Play 服务），也支持同一 Tailscale Tailnet 下的 iOS 及任意手机浏览器。桌面端一键扫码即可实时同步对话、思考与工具步骤、产出物与只读 Git Diff —— **零云端中转**、**零公网端口暴露**、**零 CDP / Electron 魔改**。
 
@@ -177,8 +177,8 @@ REMOTE_HOST=user@<remote-host> ./android/scripts/build-remote.sh
 ```bash
 ./android/scripts/build-local.sh \
   --persistent-signing \
-  --version-code 13 \
-  --version-name 0.8.2 \
+  --version-code 14 \
+  --version-name 0.8.3 \
   --notes "本地自定义构建" \
   --publish
 ```

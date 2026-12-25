@@ -68,7 +68,7 @@ import {
   type TransportProvider,
 } from './transport.js';
 
-export const BRIDGE_VERSION = '0.8.2';
+export const BRIDGE_VERSION = '0.8.3';
 const TAILSCALE_DETECT_CACHE_MS = 5_000;
 const DEFAULT_AUTO_RETRY_DELAYS_MS = [3_000, 10_000, 30_000, 60_000] as const;
 const DEFAULT_STANDBY_POLL_INTERVAL_MS = 5_000;
