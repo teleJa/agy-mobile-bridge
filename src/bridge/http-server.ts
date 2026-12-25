@@ -1062,9 +1062,13 @@ export class MobileHttpServer {
         const subRecord: {
           unsubscribe: () => void;
           lastRunState: ConversationRunState | null;
+          lastActiveSubagentCount: number;
+          lastWaitingForSubagents: boolean;
         } = {
           unsubscribe: () => {},
           lastRunState: null,
+          lastActiveSubagentCount: 0,
+          lastWaitingForSubagents: false,
         };
 
         try {
@@ -1072,30 +1076,41 @@ export class MobileHttpServer {
             conversationId,
             (event) => {
               const hasEntries = event.entries.length > 0 || event.reset === true;
+              const nextSubagentCount = event.activeSubagentCount ?? 0;
+              const nextWaitingForSubagents = Boolean(event.waitingForSubagents);
+
               if (hasEntries) {
                 this.sendWsEvent(client.ws, {
                   type: 'transcript_entries',
                   conversationId: event.conversationId,
                   entries: event.entries,
                   runState: event.runState,
+                  ...(nextSubagentCount > 0 ? { activeSubagentCount: nextSubagentCount } : {}),
+                  ...(nextWaitingForSubagents ? { waitingForSubagents: true } : {}),
                   ...(event.reset ? { reset: true } : {}),
                 });
               }
 
-              const runStateChanged =
+              const stateChanged =
                 subRecord.lastRunState !== null &&
-                subRecord.lastRunState !== event.runState;
+                (subRecord.lastRunState !== event.runState ||
+                  subRecord.lastActiveSubagentCount !== nextSubagentCount ||
+                  subRecord.lastWaitingForSubagents !== nextWaitingForSubagents);
               const isPureStateEvent = !hasEntries;
 
-              if (runStateChanged || isPureStateEvent) {
+              if (stateChanged || isPureStateEvent) {
                 this.sendWsEvent(client.ws, {
                   type: 'conversation_state',
                   conversationId: event.conversationId,
                   runState: event.runState,
+                  ...(nextSubagentCount > 0 ? { activeSubagentCount: nextSubagentCount } : {}),
+                  ...(nextWaitingForSubagents ? { waitingForSubagents: true } : {}),
                   updateTime: new Date().toISOString(),
                 });
               }
               subRecord.lastRunState = event.runState;
+              subRecord.lastActiveSubagentCount = nextSubagentCount;
+              subRecord.lastWaitingForSubagents = nextWaitingForSubagents;
             },
             { afterStepIndex },
           );

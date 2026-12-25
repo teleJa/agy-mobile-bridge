@@ -575,10 +575,14 @@ export function App() {
 
       case 'transcript_entries': {
         patchSeqRef.current += 1;
+        const nextSubagentCount = evt.activeSubagentCount ?? 0;
+        const nextWaitingForSubagents = Boolean(evt.waitingForSubagents);
         const nextPatch: LiveTranscriptPatch = {
           conversationId: evt.conversationId,
           entries: evt.entries,
           runState: evt.runState,
+          activeSubagentCount: nextSubagentCount,
+          waitingForSubagents: nextWaitingForSubagents,
           reset: evt.reset,
           seq: patchSeqRef.current,
         };
@@ -586,7 +590,13 @@ export function App() {
         setConversations((prev) =>
           prev.map((c) =>
             c.id === evt.conversationId
-              ? { ...c, runState: evt.runState, updateTime: new Date().toISOString() }
+              ? {
+                  ...c,
+                  runState: evt.runState,
+                  activeSubagentCount: nextSubagentCount > 0 ? nextSubagentCount : undefined,
+                  waitingForSubagents: nextWaitingForSubagents ? true : undefined,
+                  updateTime: new Date().toISOString(),
+                }
               : c,
           ),
         );
@@ -595,9 +605,13 @@ export function App() {
 
       case 'conversation_state': {
         patchSeqRef.current += 1;
+        const nextSubagentCount = evt.activeSubagentCount ?? 0;
+        const nextWaitingForSubagents = Boolean(evt.waitingForSubagents);
         const nextPatch: LiveTranscriptPatch = {
           conversationId: evt.conversationId,
           runState: evt.runState,
+          activeSubagentCount: nextSubagentCount,
+          waitingForSubagents: nextWaitingForSubagents,
           title: evt.title,
           summary: evt.summary,
           seq: patchSeqRef.current,
@@ -609,6 +623,8 @@ export function App() {
               ? {
                   ...c,
                   runState: evt.runState,
+                  activeSubagentCount: nextSubagentCount > 0 ? nextSubagentCount : undefined,
+                  waitingForSubagents: nextWaitingForSubagents ? true : undefined,
                   updateTime: evt.updateTime || c.updateTime,
                   ...(evt.title ? { title: evt.title } : {}),
                   ...(evt.summary ? { summary: evt.summary } : {}),

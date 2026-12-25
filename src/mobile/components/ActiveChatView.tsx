@@ -26,6 +26,8 @@ export interface LiveTranscriptPatch {
   conversationId: string;
   entries?: TranscriptEntry[];
   runState?: ConversationRunState;
+  activeSubagentCount?: number;
+  waitingForSubagents?: boolean;
   reset?: boolean;
   title?: string;
   summary?: string;
@@ -98,6 +100,12 @@ export function ActiveChatView({
   const [runState, setRunState] = useState<ConversationRunState>(
     initialConversation?.runState ?? 'RUN_STATE_IDLE',
   );
+  const [activeSubagentCount, setActiveSubagentCount] = useState<number>(
+    initialConversation?.activeSubagentCount ?? 0,
+  );
+  const [waitingForSubagents, setWaitingForSubagents] = useState<boolean>(
+    Boolean(initialConversation?.waitingForSubagents),
+  );
   const [queueState, setQueueState] = useState<ConversationQueueState>({
     conversationId,
     items: [],
@@ -136,6 +144,10 @@ export function ActiveChatView({
       const sorted = [...page.entries].sort((a, b) => a.stepIndex - b.stepIndex);
       setEntries(sorted);
       setRunState(page.runState);
+      setActiveSubagentCount(page.activeSubagentCount ?? conv?.activeSubagentCount ?? 0);
+      setWaitingForSubagents(
+        Boolean(page.waitingForSubagents ?? conv?.waitingForSubagents),
+      );
       setHasMore(page.hasMore);
       setNextCursor(page.nextCursor);
       if (conv) {
@@ -162,6 +174,9 @@ export function ActiveChatView({
     setArtifactsCount(null);
     setDiffFilesCount(null);
     setEntries([]);
+    setRunState(initialConversation?.runState ?? 'RUN_STATE_IDLE');
+    setActiveSubagentCount(initialConversation?.activeSubagentCount ?? 0);
+    setWaitingForSubagents(Boolean(initialConversation?.waitingForSubagents));
     setQueueState({
       conversationId,
       items: [],
@@ -214,6 +229,8 @@ export function ActiveChatView({
             }
           }
           setRunState(page.runState);
+          setActiveSubagentCount(page.activeSubagentCount ?? 0);
+          setWaitingForSubagents(Boolean(page.waitingForSubagents));
         })
         .catch(() => {
           // WS stream remains primary
@@ -250,16 +267,24 @@ export function ActiveChatView({
     }
 
     let latestRunState: ConversationRunState | undefined;
+    let latestSubagentCount: number | undefined;
+    let latestWaitingForSubagents: boolean | undefined;
     let latestTitle: string | undefined;
     let latestSummary: string | undefined;
     for (const p of relevant) {
-      if (p.runState) latestRunState = p.runState;
+      if (p.runState) {
+        latestRunState = p.runState;
+        latestSubagentCount = p.activeSubagentCount ?? 0;
+        latestWaitingForSubagents = Boolean(p.waitingForSubagents);
+      }
       if (p.title) latestTitle = p.title;
       if (p.summary) latestSummary = p.summary;
     }
 
     if (latestRunState) {
       setRunState(latestRunState);
+      setActiveSubagentCount(latestSubagentCount ?? 0);
+      setWaitingForSubagents(Boolean(latestWaitingForSubagents));
     }
     if (latestTitle || latestSummary || latestRunState) {
       setConversation((prev) =>
@@ -268,7 +293,16 @@ export function ActiveChatView({
               ...prev,
               ...(latestTitle ? { title: latestTitle } : {}),
               ...(latestSummary ? { summary: latestSummary } : {}),
-              ...(latestRunState ? { runState: latestRunState } : {}),
+              ...(latestRunState
+                ? {
+                    runState: latestRunState,
+                    activeSubagentCount:
+                      latestSubagentCount && latestSubagentCount > 0
+                        ? latestSubagentCount
+                        : undefined,
+                    waitingForSubagents: latestWaitingForSubagents ? true : undefined,
+                  }
+                : {}),
             }
           : prev,
       );
@@ -305,7 +339,14 @@ export function ActiveChatView({
 
   const handleMessageSent = useCallback(() => {
     setRunState('RUN_STATE_RUNNING');
-    onConversationUpdated({ id: conversationId, runState: 'RUN_STATE_RUNNING' });
+    setActiveSubagentCount(0);
+    setWaitingForSubagents(false);
+    onConversationUpdated({
+      id: conversationId,
+      runState: 'RUN_STATE_RUNNING',
+      activeSubagentCount: undefined,
+      waitingForSubagents: undefined,
+    });
     // Fetch incremental catch-up shortly after send in case WS is reconnecting
     window.setTimeout(() => {
       void getTranscript(conversationId, {
@@ -325,6 +366,8 @@ export function ActiveChatView({
             });
           }
           setRunState(page.runState);
+          setActiveSubagentCount(page.activeSubagentCount ?? 0);
+          setWaitingForSubagents(Boolean(page.waitingForSubagents));
         })
         .catch(() => {
           // WS stream remains primary
@@ -372,7 +415,12 @@ export function ActiveChatView({
                 }`}
                 aria-hidden="true"
               />
-              <span>{getRunStateLabel(runState)}</span>
+              <span>
+                {getRunStateLabel(runState, {
+                  waitingForSubagents,
+                  activeSubagentCount,
+                })}
+              </span>
             </span>
             {readOnly && <span className="chat-top-readonly">只读</span>}
           </div>
@@ -431,6 +479,8 @@ export function ActiveChatView({
         conversationId={conversationId}
         entries={entries}
         runState={runState}
+        waitingForSubagents={waitingForSubagents}
+        activeSubagentCount={activeSubagentCount}
         queueState={queueState}
         projectName={resolvedProjectName}
         defaultModel={defaultModel}
@@ -447,7 +497,17 @@ export function ActiveChatView({
         onQueueStateChange={setQueueState}
         onRunStateChange={(nextState) => {
           setRunState(nextState);
-          onConversationUpdated({ id: conversationId, runState: nextState });
+          if (nextState !== 'RUN_STATE_RUNNING') {
+            setActiveSubagentCount(0);
+            setWaitingForSubagents(false);
+          }
+          onConversationUpdated({
+            id: conversationId,
+            runState: nextState,
+            ...(nextState !== 'RUN_STATE_RUNNING'
+              ? { activeSubagentCount: undefined, waitingForSubagents: undefined }
+              : {}),
+          });
         }}
         onNotify={onNotify}
       />

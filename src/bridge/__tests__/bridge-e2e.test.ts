@@ -2234,4 +2234,311 @@ describe('bridge end-to-end: Control API + Mobile HTTP/WS security + pairing + l
       rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it('pushes waitingForSubagents over WS and holds queued messages until active subagents finish (unmocked DesktopSyncBackend + MobileHttpServer)', async () => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'agy-bridge-subagent-e2e-'));
+    const dataDir = join(tmpRoot, 'data');
+    const mobileUiDir = join(tmpRoot, 'mobile-ui');
+    const appDataDir = join(tmpRoot, 'antigravity');
+    const configDir = join(tmpRoot, 'config');
+    const parentId = 'e2e-parent-001';
+    const childId = 'e2e-subagent-001';
+    const projectId = 'proj-e2e-sub';
+    const csrfToken = 'e2e-sub-ls-csrf';
+    const sentMessagesFile = join(tmpRoot, 'sent-messages.jsonl');
+    const fakeAgentApi = join(tmpRoot, 'fake-agentapi.mjs');
+
+    mkdirSync(mobileUiDir, { recursive: true });
+    mkdirSync(join(configDir, 'projects'), { recursive: true });
+    mkdirSync(join(appDataDir, 'brain', parentId, '.system_generated', 'logs'), {
+      recursive: true,
+    });
+    writeFileSync(join(mobileUiDir, 'index.html'), '<!doctype html><html><body>ok</body></html>');
+    writeFileSync(
+      join(configDir, 'projects', `${projectId}.json`),
+      JSON.stringify({ id: projectId, name: 'Subagent E2E', projectResources: { resources: [] } }),
+    );
+    writeFileSync(
+      join(appDataDir, 'brain', parentId, '.system_generated', 'logs', 'transcript.jsonl'),
+      JSON.stringify({
+        step_index: 0,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-25T10:00:00Z',
+        content: `Created the following subagent:\n{\n  "conversationId": "${childId}"\n}`,
+      }) + '\n',
+    );
+    writeFileSync(
+      fakeAgentApi,
+      `#!/usr/bin/env node\nimport { appendFileSync } from 'node:fs';\nappendFileSync(${JSON.stringify(sentMessagesFile)}, JSON.stringify({ id: process.argv[6], content: process.argv[7] }) + '\\n');\nprocess.stdout.write(JSON.stringify({ ok: true }));\n`,
+      { mode: 0o755 },
+    );
+
+    const states = new Map<string, string>([
+      [parentId, 'RUN_STATE_RUNNING'],
+      [childId, 'RUN_STATE_RUNNING'],
+    ]);
+
+    const lsServer = createHttpServer((req, res) => {
+      if (req.headers['x-antigravity-csrf-token'] !== csrfToken) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end('{}');
+        return;
+      }
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as Record<
+          string,
+          unknown
+        >;
+        if (req.url === '/product.v1.ConversationService/ListConversations') {
+          if (body.parentConversationId === parentId) {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                conversations: [
+                  {
+                    id: childId,
+                    metadata: {
+                      createTime: '2026-12-25T10:00:00Z',
+                      projectId,
+                      parentConversationId: parentId,
+                      rootConversationId: parentId,
+                    },
+                    annotations: {},
+                    state: {
+                      runState: states.get(childId),
+                      updateTime: '2026-12-25T10:00:05Z',
+                    },
+                  },
+                ],
+              }),
+            );
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              conversations: [
+                {
+                  id: parentId,
+                  metadata: {
+                    createTime: '2026-12-25T10:00:00Z',
+                    projectId,
+                    rootConversationId: parentId,
+                  },
+                  annotations: { title: 'Orchestrator' },
+                  state: {
+                    runState: states.get(parentId),
+                    updateTime: '2026-12-25T10:00:05Z',
+                  },
+                },
+              ],
+            }),
+          );
+          return;
+        }
+        if (req.url === '/product.v1.ConversationService/GetConversation') {
+          const cid = String(body.conversationId ?? '');
+          if (cid === parentId) {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                id: parentId,
+                metadata: {
+                  createTime: '2026-12-25T10:00:00Z',
+                  projectId,
+                  rootConversationId: parentId,
+                },
+                annotations: { title: 'Orchestrator' },
+                state: {
+                  runState: states.get(parentId),
+                  updateTime: '2026-12-25T10:00:05Z',
+                },
+              }),
+            );
+            return;
+          }
+          if (cid === childId) {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                id: childId,
+                metadata: {
+                  createTime: '2026-12-25T10:00:00Z',
+                  projectId,
+                  parentConversationId: parentId,
+                  rootConversationId: parentId,
+                },
+                annotations: {},
+                state: {
+                  runState: states.get(childId),
+                  updateTime: '2026-12-25T10:00:05Z',
+                },
+              }),
+            );
+            return;
+          }
+        }
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end('{}');
+      });
+    });
+
+    await new Promise<void>((resolvePromise) => {
+      lsServer.listen(0, '127.0.0.1', () => resolvePromise());
+    });
+    const lsAddr = lsServer.address();
+    assert.ok(lsAddr && typeof lsAddr === 'object');
+
+    const backend = createDesktopSyncBackend({
+      lsAddress: `127.0.0.1:${lsAddr.port}`,
+      csrfToken,
+      agentApiExe: fakeAgentApi,
+      appDataDir,
+      configDir,
+      runStatePollMs: 60,
+      watchFallbackPollMs: 120,
+      subagentCacheTtlMs: 5000,
+    });
+
+    const controller = new BridgeController({
+      dataDir,
+      backend,
+      mobileUiDir,
+      env: { ...process.env, [ENV_ALLOW_LOOPBACK]: '1' },
+      disableAutoUpdateScheduler: true,
+    });
+
+    try {
+      const status = await controller.start({ mode: 'loopback' });
+      assert.ok(status.transport && status.pairing);
+      const pairCode = new URL(status.pairing.pairUrl).hash.slice(3);
+
+      const pairRes = await rawHttp({
+        port: status.transport.localPort,
+        method: 'POST',
+        path: MOBILE_ROUTES.PAIR_EXCHANGE,
+        headers: {
+          Host: status.transport.host,
+          Origin: status.transport.origin,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ code: pairCode }),
+      });
+      const pairJson = JSON.parse(pairRes.body) as MobileApiResponse<PairExchangeResponse>;
+      assert.equal(pairJson.ok, true);
+      if (!pairJson.ok) return;
+      const setCookie = pairRes.headers['set-cookie'];
+      const cookiePair = (Array.isArray(setCookie) ? setCookie[0] : setCookie ?? '').split(';')[0] ?? '';
+
+      const wsEvents: WsServerEvent[] = [];
+      const ws = new WebSocket(`ws://127.0.0.1:${status.transport.localPort}${WS_PATH}`, {
+        headers: {
+          Host: status.transport.host,
+          Origin: status.transport.origin,
+          Cookie: cookiePair,
+        },
+      });
+      await new Promise<void>((resolvePromise, rejectPromise) => {
+        ws.once('open', () => resolvePromise());
+        ws.once('error', rejectPromise);
+      });
+      ws.on('message', (data) => {
+        wsEvents.push(JSON.parse(data.toString()) as WsServerEvent);
+      });
+      ws.send(JSON.stringify({ type: 'subscribe', conversationId: parentId, afterStepIndex: 0 }));
+
+      const waitUntil = (pred: () => boolean, timeoutMs = 2500) =>
+        new Promise<void>((resolvePromise, rejectPromise) => {
+          const start = Date.now();
+          const timer = setInterval(() => {
+            if (pred()) {
+              clearInterval(timer);
+              resolvePromise();
+            } else if (Date.now() - start > timeoutMs) {
+              clearInterval(timer);
+              rejectPromise(new Error('Timed out waiting for WS condition'));
+            }
+          }, 25);
+        });
+
+      try {
+        await waitUntil(() =>
+          wsEvents.some(
+            (e) =>
+              e.type === 'conversation_state' &&
+              e.conversationId === parentId &&
+              e.runState === 'RUN_STATE_RUNNING' &&
+              !e.waitingForSubagents,
+          ),
+        );
+
+        // Main agent goes IDLE while subagent keeps running -> WS must emit waitingForSubagents=true
+        states.set(parentId, 'RUN_STATE_IDLE');
+        await waitUntil(() =>
+          wsEvents.some(
+            (e) =>
+              e.type === 'conversation_state' &&
+              e.conversationId === parentId &&
+              e.runState === 'RUN_STATE_RUNNING' &&
+              e.waitingForSubagents === true &&
+              e.activeSubagentCount === 1,
+          ),
+        );
+
+        // Enqueue a follow-up message while waiting for subagent -> must NOT drain prematurely
+        const enqRes = await rawHttp({
+          port: status.transport.localPort,
+          method: 'POST',
+          path: mobileRouteHelpers.conversationQueue(parentId),
+          headers: {
+            Host: status.transport.host,
+            Origin: status.transport.origin,
+            Cookie: cookiePair,
+            [CSRF_HEADER_NAME]: pairJson.data.csrfToken,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ content: 'Follow-up after subagent finishes' }),
+        });
+        assert.equal(enqRes.status, 201);
+
+        await new Promise((r) => setTimeout(r, 250));
+        assert.equal(
+          existsSync(sentMessagesFile),
+          false,
+          'Queued message must stay queued while subagent is still running',
+        );
+
+        // Subagent finishes -> WS emits RUN_STATE_IDLE and queued message drains automatically
+        states.set(childId, 'RUN_STATE_IDLE');
+        await waitUntil(() =>
+          wsEvents.some(
+            (e) =>
+              e.type === 'conversation_state' &&
+              e.conversationId === parentId &&
+              e.runState === 'RUN_STATE_IDLE' &&
+              !e.waitingForSubagents,
+          ),
+        );
+        await waitUntil(() => existsSync(sentMessagesFile));
+
+        const sentLines = readFileSync(sentMessagesFile, 'utf8')
+          .trim()
+          .split('\n')
+          .map((l) => JSON.parse(l) as { id: string; content: string });
+        assert.equal(sentLines.length, 1);
+        assert.equal(sentLines[0].id, parentId);
+        assert.equal(sentLines[0].content, 'Follow-up after subagent finishes');
+      } finally {
+        ws.close();
+      }
+    } finally {
+      await controller.dispose();
+      await new Promise<void>((resolvePromise) => lsServer.close(() => resolvePromise()));
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });

@@ -3157,6 +3157,17 @@ button:disabled {
   background: var(--surface);
 }
 
+.drawer-subagent-tag {
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--ok-soft);
+  color: var(--ok-fg);
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .drawer-conv-time {
   white-space: nowrap;
   flex-shrink: 0;

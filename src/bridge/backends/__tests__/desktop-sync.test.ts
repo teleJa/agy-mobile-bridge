@@ -1127,3 +1127,435 @@ describe('desktop-sync backend end-to-end with temp fixtures & mock LS', () => {
     await backend.dispose?.();
   });
 });
+
+describe('DesktopSyncBackend subagent-aware runState aggregation', () => {
+  let rootTmp: string;
+  let appDataDir: string;
+  let configDir: string;
+  let lsServer: http.Server;
+  let lsAddress: string;
+  const csrfToken = 'subagent-csrf-token';
+  const parentId = 'parent-conv-0001';
+  const child1Id = 'subagent-conv-0001';
+  const child2Id = 'subagent-conv-0002';
+  const grandChildId = 'grandchild-conv-0001';
+  const unrelatedRunningId = 'unrelated-conv-9999';
+  const swarmOnlyParentId = 'swarm-parent-0001';
+  const swarmChildId = 'swarm-child-0001';
+  const projectId = 'proj-subagent-01';
+
+  const runStates = new Map<string, string>();
+  let failChildListRequests = false;
+
+  function buildRawConv(
+    id: string,
+    opts: {
+      parentConversationId?: string;
+      rootConversationId?: string;
+      title?: string;
+      updateTime?: string;
+    } = {},
+  ) {
+    return {
+      id,
+      metadata: {
+        createTime: '2026-12-25T10:00:00Z',
+        projectId,
+        rootConversationId: opts.rootConversationId ?? id,
+        ...(opts.parentConversationId ? { parentConversationId: opts.parentConversationId } : {}),
+      },
+      annotations: opts.title ? { title: opts.title } : {},
+      state: {
+        summary: opts.title ?? '',
+        runState: runStates.get(id) ?? 'RUN_STATE_IDLE',
+        updateTime: opts.updateTime ?? new Date().toISOString(),
+      },
+    };
+  }
+
+  before(async () => {
+    rootTmp = mkdtempSync(join(tmpdir(), 'agy-subagent-state-test-'));
+    appDataDir = join(rootTmp, 'antigravity');
+    configDir = join(rootTmp, 'config');
+    mkdirSync(join(configDir, 'projects'), { recursive: true });
+    mkdirSync(join(appDataDir, 'brain', parentId, '.system_generated', 'logs'), {
+      recursive: true,
+    });
+    mkdirSync(join(appDataDir, 'brain', child1Id, '.system_generated', 'logs'), {
+      recursive: true,
+    });
+    mkdirSync(join(appDataDir, 'brain', swarmOnlyParentId, '.system_generated', 'logs'), {
+      recursive: true,
+    });
+
+    writeFileSync(
+      join(configDir, 'projects', `${projectId}.json`),
+      JSON.stringify({ id: projectId, name: 'Subagent Lab', projectResources: { resources: [] } }),
+    );
+
+    // Parent transcript references child1 + an unrelated running conversation ID in plain text
+    writeFileSync(
+      join(appDataDir, 'brain', parentId, '.system_generated', 'logs', 'transcript.jsonl'),
+      [
+        JSON.stringify({
+          step_index: 0,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'DONE',
+          created_at: '2026-12-25T10:01:00Z',
+          content: `Created the following subagent:\n{\n  "conversationId": "${child1Id}"\n}`,
+        }),
+        JSON.stringify({
+          step_index: 1,
+          source: 'USER_EXPLICIT',
+          type: 'USER_INPUT',
+          status: 'DONE',
+          created_at: '2026-12-25T10:01:05Z',
+          content: `Debug log mentions {"conversationId": "${unrelatedRunningId}"}`,
+        }),
+      ].join('\n') + '\n',
+    );
+
+    // Child1 transcript references grandchild
+    writeFileSync(
+      join(appDataDir, 'brain', child1Id, '.system_generated', 'logs', 'transcript.jsonl'),
+      JSON.stringify({
+        step_index: 0,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-25T10:01:10Z',
+        content: `Created the following subagent:\n{\n  "conversationId": "${grandChildId}"\n}`,
+      }) + '\n',
+    );
+
+    // Swarm-only parent has no transcript child references (tests LS parentConversationId discovery)
+    writeFileSync(
+      join(appDataDir, 'brain', swarmOnlyParentId, '.system_generated', 'logs', 'transcript.jsonl'),
+      JSON.stringify({
+        step_index: 0,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-25T10:01:15Z',
+        content: 'Waiting for swarm worker',
+      }) + '\n',
+    );
+
+    runStates.set(parentId, 'RUN_STATE_IDLE');
+    runStates.set(child1Id, 'RUN_STATE_IDLE');
+    runStates.set(child2Id, 'RUN_STATE_IDLE');
+    runStates.set(grandChildId, 'RUN_STATE_IDLE');
+    runStates.set(unrelatedRunningId, 'RUN_STATE_RUNNING');
+    runStates.set(swarmOnlyParentId, 'RUN_STATE_IDLE');
+    runStates.set(swarmChildId, 'RUN_STATE_IDLE');
+
+    lsServer = http.createServer((req, res) => {
+      if (req.headers['x-antigravity-csrf-token'] !== csrfToken) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 'unauthenticated' }));
+        return;
+      }
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as Record<
+          string,
+          unknown
+        >;
+        if (req.url === '/product.v1.ConversationService/ListConversations') {
+          const requestedParent =
+            typeof body.parentConversationId === 'string' ? body.parentConversationId : '';
+          if (requestedParent) {
+            if (failChildListRequests) {
+              res.writeHead(500, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ code: 'internal', message: 'simulated failure' }));
+              return;
+            }
+            if (requestedParent === parentId) {
+              res.writeHead(200, { 'Content-Type': 'application/json' });
+              res.end(
+                JSON.stringify({
+                  conversations: [
+                    buildRawConv(child1Id, {
+                      parentConversationId: parentId,
+                      rootConversationId: parentId,
+                    }),
+                    buildRawConv(child2Id, {
+                      parentConversationId: parentId,
+                      rootConversationId: parentId,
+                    }),
+                  ],
+                }),
+              );
+              return;
+            }
+            if (requestedParent === swarmOnlyParentId) {
+              res.writeHead(200, { 'Content-Type': 'application/json' });
+              res.end(
+                JSON.stringify({
+                  conversations: [
+                    buildRawConv(swarmChildId, {
+                      parentConversationId: swarmOnlyParentId,
+                      rootConversationId: swarmOnlyParentId,
+                    }),
+                  ],
+                }),
+              );
+              return;
+            }
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ conversations: [] }));
+            return;
+          }
+
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              conversations: [
+                buildRawConv(parentId, { title: 'Main Orchestrator' }),
+                buildRawConv(swarmOnlyParentId, { title: 'Swarm Coordinator' }),
+                buildRawConv(unrelatedRunningId, { title: 'Other Running Thread' }),
+              ],
+            }),
+          );
+          return;
+        }
+
+        if (req.url === '/product.v1.ConversationService/GetConversation') {
+          const cid = String(body.conversationId ?? '');
+          const map: Record<string, ReturnType<typeof buildRawConv>> = {
+            [parentId]: buildRawConv(parentId, { title: 'Main Orchestrator' }),
+            [child1Id]: buildRawConv(child1Id, {
+              parentConversationId: parentId,
+              rootConversationId: parentId,
+            }),
+            [child2Id]: buildRawConv(child2Id, {
+              parentConversationId: parentId,
+              rootConversationId: parentId,
+            }),
+            [grandChildId]: buildRawConv(grandChildId, {
+              parentConversationId: child1Id,
+              rootConversationId: parentId,
+            }),
+            [unrelatedRunningId]: buildRawConv(unrelatedRunningId, {
+              title: 'Other Running Thread',
+            }),
+            [swarmOnlyParentId]: buildRawConv(swarmOnlyParentId, { title: 'Swarm Coordinator' }),
+            [swarmChildId]: buildRawConv(swarmChildId, {
+              parentConversationId: swarmOnlyParentId,
+              rootConversationId: swarmOnlyParentId,
+            }),
+          };
+          const found = map[cid];
+          if (found) {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify(found));
+            return;
+          }
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ code: 'not_found' }));
+          return;
+        }
+
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end('{}');
+      });
+    });
+
+    await new Promise<void>((resolvePromise) => {
+      lsServer.listen(0, '127.0.0.1', () => {
+        const addr = lsServer.address();
+        assert.ok(addr && typeof addr === 'object');
+        lsAddress = `127.0.0.1:${addr.port}`;
+        resolvePromise();
+      });
+    });
+  });
+
+  after(async () => {
+    await new Promise<void>((resolvePromise) => lsServer.close(() => resolvePromise()));
+    rmSync(rootTmp, { recursive: true, force: true });
+  });
+
+  it('ignores unrelated running conversation IDs mentioned in transcript and stays IDLE when no subagents run', async () => {
+    runStates.set(parentId, 'RUN_STATE_IDLE');
+    runStates.set(child1Id, 'RUN_STATE_IDLE');
+    runStates.set(child2Id, 'RUN_STATE_IDLE');
+    runStates.set(grandChildId, 'RUN_STATE_IDLE');
+    runStates.set(unrelatedRunningId, 'RUN_STATE_RUNNING');
+    runStates.set(swarmOnlyParentId, 'RUN_STATE_IDLE');
+    runStates.set(swarmChildId, 'RUN_STATE_IDLE');
+
+    const backend = createDesktopSyncBackend({
+      lsAddress,
+      csrfToken,
+      appDataDir,
+      configDir,
+      subagentCacheTtlMs: 50,
+    });
+    const conv = await backend.getConversation(parentId);
+    assert.ok(conv);
+    assert.equal(conv.runState, 'RUN_STATE_IDLE');
+    assert.equal(conv.waitingForSubagents, undefined);
+    assert.equal(conv.activeSubagentCount, undefined);
+
+    const list = await backend.listConversations();
+    const listedParent = list.conversations.find((c) => c.id === parentId);
+    assert.equal(listedParent?.runState, 'RUN_STATE_IDLE');
+    assert.equal(listedParent?.waitingForSubagents, undefined);
+    await backend.dispose?.();
+  });
+
+  it('reports RUN_STATE_RUNNING + waitingForSubagents across getConversation, getTranscript, and listConversations for direct, swarm, and nested subagents', async () => {
+    const backend = createDesktopSyncBackend({
+      lsAddress,
+      csrfToken,
+      appDataDir,
+      configDir,
+      subagentCacheTtlMs: 50,
+    });
+
+    // 1. Two direct subagents running + swarm child running
+    runStates.set(parentId, 'RUN_STATE_IDLE');
+    runStates.set(child1Id, 'RUN_STATE_RUNNING');
+    runStates.set(child2Id, 'RUN_STATE_RUNNING');
+    runStates.set(grandChildId, 'RUN_STATE_IDLE');
+    runStates.set(swarmOnlyParentId, 'RUN_STATE_IDLE');
+    runStates.set(swarmChildId, 'RUN_STATE_RUNNING');
+
+    const conv = await backend.getConversation(parentId);
+    assert.equal(conv?.runState, 'RUN_STATE_RUNNING');
+    assert.equal(conv?.waitingForSubagents, true);
+    assert.equal(conv?.activeSubagentCount, 2);
+
+    const page = await backend.getTranscript(parentId);
+    assert.equal(page.runState, 'RUN_STATE_RUNNING');
+    assert.equal(page.waitingForSubagents, true);
+    assert.equal(page.activeSubagentCount, 2);
+
+    const list = await backend.listConversations();
+    const listedParent = list.conversations.find((c) => c.id === parentId);
+    const listedSwarm = list.conversations.find((c) => c.id === swarmOnlyParentId);
+    assert.equal(listedParent?.runState, 'RUN_STATE_RUNNING');
+    assert.equal(listedParent?.waitingForSubagents, true);
+    assert.equal(listedParent?.activeSubagentCount, 2);
+    assert.equal(listedSwarm?.runState, 'RUN_STATE_RUNNING');
+    assert.equal(listedSwarm?.waitingForSubagents, true);
+    assert.equal(listedSwarm?.activeSubagentCount, 1);
+
+    // 2. Nested grandchild running while both parent and direct child1 are IDLE
+    runStates.set(child1Id, 'RUN_STATE_IDLE');
+    runStates.set(child2Id, 'RUN_STATE_IDLE');
+    runStates.set(grandChildId, 'RUN_STATE_RUNNING');
+    runStates.set(swarmChildId, 'RUN_STATE_IDLE');
+
+    const nestedConv = await backend.getConversation(parentId);
+    assert.equal(nestedConv?.runState, 'RUN_STATE_RUNNING');
+    assert.equal(nestedConv?.waitingForSubagents, true);
+    assert.equal(nestedConv?.activeSubagentCount, 1);
+
+    // 3. Graceful fallback if ListConversations(parentConversationId) fails (transcript IDs still work)
+    failChildListRequests = true;
+    try {
+      const degraded = await backend.getConversation(parentId);
+      assert.equal(degraded?.runState, 'RUN_STATE_RUNNING');
+      assert.equal(degraded?.waitingForSubagents, true);
+    } finally {
+      failChildListRequests = false;
+    }
+
+    runStates.set(grandChildId, 'RUN_STATE_IDLE');
+    await backend.dispose?.();
+  });
+
+  it('streams smooth state transitions via subscribeTranscript without flashing IDLE while waiting on subagents', async () => {
+    runStates.set(parentId, 'RUN_STATE_RUNNING');
+    runStates.set(child1Id, 'RUN_STATE_RUNNING');
+    runStates.set(child2Id, 'RUN_STATE_RUNNING');
+    runStates.set(grandChildId, 'RUN_STATE_IDLE');
+
+    const backend = createDesktopSyncBackend({
+      lsAddress,
+      csrfToken,
+      appDataDir,
+      configDir,
+      runStatePollMs: 60,
+      watchFallbackPollMs: 120,
+      subagentCacheTtlMs: 5000,
+    });
+
+    const events: TranscriptUpdateEvent[] = [];
+    const unsubscribe = backend.subscribeTranscript(
+      parentId,
+      (evt) => {
+        events.push(evt);
+      },
+      { afterStepIndex: 1 },
+    );
+
+    const waitUntil = (pred: () => boolean, timeoutMs = 2000) =>
+      new Promise<void>((resolvePromise, rejectPromise) => {
+        const start = Date.now();
+        const timer = setInterval(() => {
+          if (pred()) {
+            clearInterval(timer);
+            resolvePromise();
+          } else if (Date.now() - start > timeoutMs) {
+            clearInterval(timer);
+            rejectPromise(new Error('Timed out waiting for expected transcript state event'));
+          }
+        }, 25);
+      });
+
+    try {
+      // Phase 1: Main agent running on its own
+      await waitUntil(() =>
+        events.some((e) => e.runState === 'RUN_STATE_RUNNING' && !e.waitingForSubagents),
+      );
+
+      // Phase 2: Main agent finishes turn (IDLE) while 2 subagents are running
+      runStates.set(parentId, 'RUN_STATE_IDLE');
+      await waitUntil(() =>
+        events.some(
+          (e) =>
+            e.runState === 'RUN_STATE_RUNNING' &&
+            e.waitingForSubagents === true &&
+            e.activeSubagentCount === 2,
+        ),
+      );
+
+      // Ensure we never flashed RUN_STATE_IDLE during the transition
+      assert.equal(
+        events.some((e) => e.runState === 'RUN_STATE_IDLE'),
+        false,
+        'Must not flash RUN_STATE_IDLE while subagents are still running',
+      );
+
+      // Phase 3: One subagent finishes -> count drops from 2 to 1
+      runStates.set(child2Id, 'RUN_STATE_IDLE');
+      await waitUntil(() =>
+        events.some(
+          (e) =>
+            e.runState === 'RUN_STATE_RUNNING' &&
+            e.waitingForSubagents === true &&
+            e.activeSubagentCount === 1,
+        ),
+      );
+
+      // Phase 4: Last subagent finishes -> main conversation cleanly transitions to IDLE
+      runStates.set(child1Id, 'RUN_STATE_IDLE');
+      await waitUntil(() =>
+        events.some(
+          (e) =>
+            e.runState === 'RUN_STATE_IDLE' &&
+            !e.waitingForSubagents &&
+            e.activeSubagentCount === undefined,
+        ),
+      );
+    } finally {
+      unsubscribe();
+      await backend.dispose?.();
+    }
+  });
+});

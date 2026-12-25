@@ -98,6 +98,8 @@ interface ChatTabProps {
   conversationId: string;
   entries: TranscriptEntry[];
   runState: ConversationRunState;
+  waitingForSubagents?: boolean;
+  activeSubagentCount?: number;
   queueState: ConversationQueueState;
   projectName?: string;
   defaultModel: string;
@@ -481,6 +483,8 @@ export function ChatTab({
   conversationId,
   entries,
   runState,
+  waitingForSubagents = false,
+  activeSubagentCount = 0,
   queueState,
   projectName,
   defaultModel,
@@ -662,6 +666,8 @@ export function ChatTab({
   };
 
   const isRunning = runState === 'RUN_STATE_RUNNING' || showOptimistic;
+  const isWaitingSubagents =
+    runState === 'RUN_STATE_RUNNING' && !showOptimistic && waitingForSubagents;
   const isCancelling = runState === 'RUN_STATE_CANCELLING';
   const isBusy = isRunning || isCancelling;
   const isEditingQueue = composerMode.kind === 'edit-queue';
@@ -1240,7 +1246,13 @@ export function ChatTab({
           {isRunning && (
             <div className="streaming-indicator" role="status" aria-live="polite">
               <span className="live-dot-sm is-running" aria-hidden="true" />
-              <span>桌面 Antigravity 正在实时输出…</span>
+              <span>
+                {isWaitingSubagents
+                  ? activeSubagentCount > 1
+                    ? `主 Agent 正在等待 ${activeSubagentCount} 个子代理完成…`
+                    : '主 Agent 正在等待子代理完成…'
+                  : '桌面 Antigravity 正在实时输出…'}
+              </span>
             </div>
           )}
 
@@ -1422,7 +1434,9 @@ export function ChatTab({
                   isEditingQueue
                     ? '修改排队消息内容…'
                     : isBusy
-                      ? '运行中，输入消息可加入待发队列…'
+                      ? isWaitingSubagents
+                        ? '子代理运行中，输入消息可加入待发队列…'
+                        : '运行中，输入消息可加入待发队列…'
                       : pendingImages.length > 0
                         ? '补充图片说明，或直接发送…'
                         : '继续发消息给桌面 Antigravity...'
@@ -1445,7 +1459,13 @@ export function ChatTab({
                     <span className="ctx-muted-status">修改后点击右侧保存</span>
                   ) : isBusy ? (
                     <span className="ctx-muted-item">
-                      {isCancelling ? '取消中 · 发送将入队' : '运行中 · 发送将入队'}
+                      {isCancelling
+                        ? '取消中 · 发送将入队'
+                        : isWaitingSubagents
+                          ? activeSubagentCount > 1
+                            ? `等待 ${activeSubagentCount} 个子代理 · 发送将入队`
+                            : '等待子代理 · 发送将入队'
+                          : '运行中 · 发送将入队'}
                     </span>
                   ) : (
                     <>

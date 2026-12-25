@@ -49,6 +49,8 @@ export interface TranscriptUpdateEvent {
   conversationId: string;
   entries: TranscriptEntry[];
   runState: ConversationRunState;
+  activeSubagentCount?: number;
+  waitingForSubagents?: boolean;
   /** True when the underlying transcript was truncated/rewritten and clients should replace local state. */
   reset?: boolean;
 }

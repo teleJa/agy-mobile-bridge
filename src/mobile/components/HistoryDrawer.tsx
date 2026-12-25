@@ -344,6 +344,13 @@ export function HistoryDrawer({
                       <span className="drawer-conv-meta">
                         <span className="drawer-conv-meta-left">
                           <span className="drawer-proj-tag">{projName}</span>
+                          {isRunning && conv.waitingForSubagents && (
+                            <span className="drawer-subagent-tag">
+                              {(conv.activeSubagentCount ?? 0) > 1
+                                ? `子代理 ×${conv.activeSubagentCount}`
+                                : '等待子代理'}
+                            </span>
+                          )}
                           {conv.pinned && (
                             <span className="meta-icon-tag" aria-label="已置顶">
                               <IconPin size={11} />

@@ -70,6 +70,14 @@ const MAX_ARTIFACT_WALK_DEPTH = 3;
 const DEFAULT_TRANSCRIPT_LIMIT = 100;
 const LS_REQUEST_TIMEOUT_MS = 15_000;
 const LIST_CONVERSATIONS_TIMEOUT_MS = 45_000;
+const SUBAGENT_LOOKUP_TIMEOUT_MS = 5_000;
+const SUBAGENT_LIST_CACHE_TTL_MS = 8_000;
+const SUBAGENT_MAX_DEPTH = 3;
+const SUBAGENT_CONCURRENCY = 12;
+const LIST_CONVERSATIONS_LS_FALLBACK_LIMIT = 3;
+const LIST_CONVERSATIONS_LS_FALLBACK_WINDOW_MS = 15 * 60 * 1000;
+const MAX_TRANSCRIPT_SCAN_BYTES = 16 * 1024 * 1024;
+const MAX_SUBAGENT_CACHE_ENTRIES = 200;
 const AGENTAPI_TIMEOUT_MS = 30_000;
 const GIT_TIMEOUT_MS = 10_000;
 
@@ -98,6 +106,7 @@ export interface DesktopSyncOptions {
   configDir?: string;
   runStatePollMs?: number;
   watchFallbackPollMs?: number;
+  subagentCacheTtlMs?: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -905,6 +914,92 @@ function enrichFromFullTranscript(entries: TranscriptEntry[], fullPath: string):
 // DesktopSyncBackend factory
 // ---------------------------------------------------------------------------
 
+interface ResolvedRunState {
+  runState: ConversationRunState;
+  activeSubagentCount: number;
+  waitingForSubagents: boolean;
+}
+
+const TRANSCRIPT_CHILD_CONVERSATION_ID_RE =
+  /(?:\\"|")conversationId(?:\\"|")\s*:\s*(?:\\"|")([a-zA-Z0-9._-]{1,128})(?:\\"|")/g;
+
+function isActiveRunState(state: ConversationRunState): boolean {
+  return state === 'RUN_STATE_RUNNING' || state === 'RUN_STATE_CANCELLING';
+}
+
+function isDescendantConversation(
+  raw: RawConversation,
+  parentId: string,
+  rootId: string,
+): boolean {
+  const childId = typeof raw.id === 'string' ? raw.id.trim() : '';
+  if (!childId || childId === parentId || childId === rootId) return false;
+  const rawParent =
+    typeof raw.metadata?.parentConversationId === 'string'
+      ? raw.metadata.parentConversationId.trim()
+      : '';
+  const rawRoot =
+    typeof raw.metadata?.rootConversationId === 'string'
+      ? raw.metadata.rootConversationId.trim()
+      : '';
+  if (rawParent === parentId) return true;
+  if (rawParent.length > 0 && rawRoot === rootId) return true;
+  return false;
+}
+
+function applyResolvedRunStateToSummary(
+  summary: ConversationSummary,
+  resolved: ResolvedRunState,
+): ConversationSummary {
+  summary.runState = resolved.runState;
+  if (resolved.activeSubagentCount > 0) {
+    summary.activeSubagentCount = resolved.activeSubagentCount;
+  } else {
+    delete summary.activeSubagentCount;
+  }
+  if (resolved.waitingForSubagents) {
+    summary.waitingForSubagents = true;
+  } else {
+    delete summary.waitingForSubagents;
+  }
+  return summary;
+}
+
+async function runWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  const limit = Math.max(1, Math.min(concurrency, items.length));
+  let cursor = 0;
+
+  async function next(): Promise<void> {
+    while (true) {
+      const idx = cursor;
+      cursor += 1;
+      if (idx >= items.length) return;
+      results[idx] = await worker(items[idx]);
+    }
+  }
+
+  await Promise.all(Array.from({ length: limit }, () => next()));
+  return results;
+}
+
+function setBoundedMapEntry<K, V>(map: Map<K, V>, key: K, value: V, maxEntries: number): void {
+  if (map.has(key)) {
+    map.delete(key);
+  }
+  map.set(key, value);
+  while (map.size > maxEntries) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
 export function createDesktopSyncBackend(options: DesktopSyncOptions = {}): SessionBackend {
   const lsAddress = options.lsAddress ?? process.env.ANTIGRAVITY_LS_ADDRESS ?? '';
   const csrfToken = options.csrfToken ?? process.env.ANTIGRAVITY_CSRF_TOKEN ?? '';
@@ -916,8 +1011,14 @@ export function createDesktopSyncBackend(options: DesktopSyncOptions = {}): Sess
   const configDir = options.configDir ?? join(homedir(), '.gemini', 'config');
   const runStatePollMs = options.runStatePollMs ?? 1500;
   const watchFallbackPollMs = options.watchFallbackPollMs ?? 1000;
+  const subagentCacheTtlMs = options.subagentCacheTtlMs ?? SUBAGENT_LIST_CACHE_TTL_MS;
 
   const activeCleanups = new Set<() => void>();
+  const transcriptChildCache = new Map<
+    string,
+    { mtimeMs: number; size: number; childIds: string[] }
+  >();
+  const lsChildrenCache = new Map<string, { fetchedAt: number; childIds: string[] }>();
 
   function getBrainDir(conversationId: string): string {
     const safeId = assertSafeId(conversationId, 'conversationId');
@@ -1027,6 +1128,393 @@ export function createDesktopSyncBackend(options: DesktopSyncOptions = {}): Sess
     return map;
   }
 
+  function getTranscriptFileSignature(conversationId: string): string {
+    try {
+      const { compactPath } = getTranscriptPaths(conversationId);
+      if (!existsSync(compactPath)) return '';
+      const st = statSync(compactPath);
+      return `${st.mtimeMs}:${st.size}`;
+    } catch {
+      return '';
+    }
+  }
+
+  function extractChildIdsFromTranscript(conversationId: string): string[] {
+    let compactPath: string;
+    try {
+      compactPath = getTranscriptPaths(conversationId).compactPath;
+    } catch {
+      return [];
+    }
+    if (!existsSync(compactPath)) {
+      transcriptChildCache.delete(conversationId);
+      return [];
+    }
+    let st;
+    try {
+      st = statSync(compactPath);
+    } catch {
+      return [];
+    }
+    const cached = transcriptChildCache.get(conversationId);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      return cached.childIds;
+    }
+    if (st.size > MAX_TRANSCRIPT_SCAN_BYTES) {
+      return cached?.childIds ?? [];
+    }
+    let rawText: string;
+    try {
+      rawText = readFileSync(compactPath, 'utf8');
+    } catch {
+      return cached?.childIds ?? [];
+    }
+    const found = new Set<string>();
+    TRANSCRIPT_CHILD_CONVERSATION_ID_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = TRANSCRIPT_CHILD_CONVERSATION_ID_RE.exec(rawText)) !== null) {
+      const candidate = match[1]?.trim();
+      if (candidate && candidate !== conversationId) {
+        found.add(candidate);
+      }
+    }
+    const childIds = Array.from(found);
+    setBoundedMapEntry(
+      transcriptChildCache,
+      conversationId,
+      { mtimeMs: st.mtimeMs, size: st.size, childIds },
+      MAX_SUBAGENT_CACHE_ENTRIES,
+    );
+    return childIds;
+  }
+
+  async function fetchRawConversationSafe(conversationId: string): Promise<RawConversation | null> {
+    if (!lsAddress) return null;
+    let safeId: string;
+    try {
+      safeId = assertSafeId(conversationId, 'conversationId');
+    } catch {
+      return null;
+    }
+    try {
+      const raw = await callConversationService<RawConversation>(
+        lsAddress,
+        csrfToken,
+        'GetConversation',
+        { conversationId: safeId },
+        SUBAGENT_LOOKUP_TIMEOUT_MS,
+      );
+      return raw && raw.id ? raw : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function discoverDirectChildrenFromLs(
+    parentId: string,
+    rootId: string,
+    forceRefresh: boolean,
+  ): Promise<{ childIds: string[]; freshById: Map<string, RawConversation> }> {
+    const freshById = new Map<string, RawConversation>();
+    if (!lsAddress) return { childIds: [], freshById };
+
+    const now = Date.now();
+    const cached = lsChildrenCache.get(parentId);
+    if (!forceRefresh && cached && now - cached.fetchedAt < subagentCacheTtlMs) {
+      return { childIds: cached.childIds, freshById };
+    }
+
+    try {
+      const res = await callConversationService<{ conversations?: RawConversation[] }>(
+        lsAddress,
+        csrfToken,
+        'ListConversations',
+        {
+          parentConversationId: parentId,
+          pageSize: 50,
+          includeArchived: false,
+        },
+        SUBAGENT_LOOKUP_TIMEOUT_MS,
+      );
+      const validChildren = (res.conversations ?? []).filter((c) =>
+        isDescendantConversation(c, parentId, rootId),
+      );
+      const childIds: string[] = [];
+      for (const child of validChildren) {
+        const cid = String(child.id ?? '').trim();
+        if (!cid) continue;
+        childIds.push(cid);
+        freshById.set(cid, child);
+      }
+      setBoundedMapEntry(
+        lsChildrenCache,
+        parentId,
+        { fetchedAt: now, childIds },
+        MAX_SUBAGENT_CACHE_ENTRIES,
+      );
+      return { childIds, freshById };
+    } catch {
+      return { childIds: cached?.childIds ?? [], freshById };
+    }
+  }
+
+  async function countActiveDescendantsForRaw(
+    raw: RawConversation,
+    opts: { forceRefreshLs?: boolean; allowLsDiscovery?: boolean } = {},
+  ): Promise<number> {
+    const convId = typeof raw.id === 'string' ? raw.id.trim() : '';
+    if (!convId || !lsAddress) return 0;
+    const rootId =
+      typeof raw.metadata?.rootConversationId === 'string' && raw.metadata.rootConversationId.trim()
+        ? raw.metadata.rootConversationId.trim()
+        : convId;
+
+    const visited = new Set<string>([convId]);
+    const directCandidates = new Set<string>(extractChildIdsFromTranscript(convId));
+    const freshById = new Map<string, RawConversation>();
+
+    if (opts.allowLsDiscovery !== false) {
+      const lsRes = await discoverDirectChildrenFromLs(
+        convId,
+        rootId,
+        Boolean(opts.forceRefreshLs),
+      );
+      for (const cid of lsRes.childIds) {
+        directCandidates.add(cid);
+      }
+      for (const [cid, childRaw] of lsRes.freshById) {
+        freshById.set(cid, childRaw);
+      }
+    } else {
+      const cached = lsChildrenCache.get(convId);
+      if (cached) {
+        for (const cid of cached.childIds) {
+          directCandidates.add(cid);
+        }
+      }
+    }
+
+    if (directCandidates.size === 0) return 0;
+
+    let activeCount = 0;
+    const expectedParentById = new Map<string, string>();
+    let currentLayer = Array.from(directCandidates).filter((cid) => !visited.has(cid));
+    for (const cid of currentLayer) {
+      expectedParentById.set(cid, convId);
+    }
+
+    for (let depth = 1; depth <= SUBAGENT_MAX_DEPTH && currentLayer.length > 0; depth += 1) {
+      for (const cid of currentLayer) visited.add(cid);
+
+      const toFetch = currentLayer.filter((cid) => !freshById.has(cid));
+      if (toFetch.length > 0) {
+        const fetched = await runWithConcurrency(toFetch, SUBAGENT_CONCURRENCY, (cid) =>
+          fetchRawConversationSafe(cid),
+        );
+        for (let i = 0; i < toFetch.length; i += 1) {
+          const fetchedRaw = fetched[i];
+          if (fetchedRaw) {
+            freshById.set(toFetch[i], fetchedRaw);
+          }
+        }
+      }
+
+      const nextLayerSet = new Set<string>();
+      for (const cid of currentLayer) {
+        const childRaw = freshById.get(cid);
+        const expectedParent = expectedParentById.get(cid) ?? convId;
+        if (!childRaw || !isDescendantConversation(childRaw, expectedParent, rootId)) {
+          continue;
+        }
+        const childState = normalizeRunState(childRaw.state?.runState);
+        if (isActiveRunState(childState)) {
+          activeCount += 1;
+        } else if (depth < SUBAGENT_MAX_DEPTH) {
+          for (const grandChildId of extractChildIdsFromTranscript(cid)) {
+            if (!visited.has(grandChildId)) {
+              nextLayerSet.add(grandChildId);
+              if (!expectedParentById.has(grandChildId)) {
+                expectedParentById.set(grandChildId, cid);
+              }
+            }
+          }
+        }
+      }
+
+      currentLayer = Array.from(nextLayerSet);
+    }
+
+    return activeCount;
+  }
+
+  async function resolveEffectiveRunState(
+    raw: RawConversation,
+    opts: { forceRefreshLs?: boolean; allowLsDiscovery?: boolean } = {},
+  ): Promise<ResolvedRunState> {
+    const ownRunState = normalizeRunState(raw.state?.runState);
+    if (ownRunState !== 'RUN_STATE_IDLE') {
+      return {
+        runState: ownRunState,
+        activeSubagentCount: 0,
+        waitingForSubagents: false,
+      };
+    }
+    const activeSubagentCount = await countActiveDescendantsForRaw(raw, opts);
+    if (activeSubagentCount > 0) {
+      return {
+        runState: 'RUN_STATE_RUNNING',
+        activeSubagentCount,
+        waitingForSubagents: true,
+      };
+    }
+    return {
+      runState: 'RUN_STATE_IDLE',
+      activeSubagentCount: 0,
+      waitingForSubagents: false,
+    };
+  }
+
+  async function enrichConversationListWithSubagents(
+    rawConversations: RawConversation[],
+    mappedConversations: ConversationSummary[],
+  ): Promise<void> {
+    if (!lsAddress || rawConversations.length === 0) return;
+
+    const now = Date.now();
+    const fallbackCandidates: Array<{ index: number; raw: RawConversation; rootId: string }> = [];
+    const candidateChildIdsByParentIndex = new Map<number, Set<string>>();
+    const rootIdByParentIndex = new Map<number, string>();
+    const allChildIdsToFetch = new Set<string>();
+    const freshById = new Map<string, RawConversation>();
+
+    for (let i = 0; i < rawConversations.length; i += 1) {
+      const raw = rawConversations[i];
+      const mapped = mappedConversations[i];
+      if (!raw?.id || !mapped || mapped.runState !== 'RUN_STATE_IDLE') continue;
+
+      const rootId =
+        typeof raw.metadata?.rootConversationId === 'string' &&
+        raw.metadata.rootConversationId.trim()
+          ? raw.metadata.rootConversationId.trim()
+          : mapped.id;
+      rootIdByParentIndex.set(i, rootId);
+
+      const childIds = new Set<string>(extractChildIdsFromTranscript(mapped.id));
+      const cached = lsChildrenCache.get(mapped.id);
+      if (cached) {
+        for (const cid of cached.childIds) {
+          childIds.add(cid);
+        }
+      }
+
+      if (childIds.size > 0) {
+        candidateChildIdsByParentIndex.set(i, childIds);
+        for (const cid of childIds) {
+          allChildIdsToFetch.add(cid);
+        }
+      } else if (fallbackCandidates.length < LIST_CONVERSATIONS_LS_FALLBACK_LIMIT) {
+        const updatedMs = Date.parse(mapped.updateTime || mapped.createTime || '');
+        if (!Number.isNaN(updatedMs) && now - updatedMs <= LIST_CONVERSATIONS_LS_FALLBACK_WINDOW_MS) {
+          fallbackCandidates.push({ index: i, raw, rootId });
+        }
+      }
+    }
+
+    if (fallbackCandidates.length > 0) {
+      await runWithConcurrency(fallbackCandidates, LIST_CONVERSATIONS_LS_FALLBACK_LIMIT, async (item) => {
+        const lsRes = await discoverDirectChildrenFromLs(item.raw.id!, item.rootId, false);
+        if (lsRes.childIds.length > 0) {
+          const set = candidateChildIdsByParentIndex.get(item.index) ?? new Set<string>();
+          for (const cid of lsRes.childIds) {
+            set.add(cid);
+            if (!lsRes.freshById.has(cid)) {
+              allChildIdsToFetch.add(cid);
+            }
+          }
+          candidateChildIdsByParentIndex.set(item.index, set);
+          for (const [cid, childRaw] of lsRes.freshById) {
+            freshById.set(cid, childRaw);
+          }
+        }
+      });
+    }
+
+    if (candidateChildIdsByParentIndex.size === 0) return;
+
+    const toFetch = Array.from(allChildIdsToFetch).filter((cid) => !freshById.has(cid));
+    if (toFetch.length > 0) {
+      const fetched = await runWithConcurrency(toFetch, SUBAGENT_CONCURRENCY, (cid) =>
+        fetchRawConversationSafe(cid),
+      );
+      for (let i = 0; i < toFetch.length; i += 1) {
+        const fetchedRaw = fetched[i];
+        if (fetchedRaw) {
+          freshById.set(toFetch[i], fetchedRaw);
+        }
+      }
+    }
+
+    for (const [idx, directIds] of candidateChildIdsByParentIndex.entries()) {
+      const mapped = mappedConversations[idx];
+      const rootId = rootIdByParentIndex.get(idx) ?? mapped.id;
+      const visited = new Set<string>([mapped.id]);
+      const expectedParentById = new Map<string, string>();
+      let activeCount = 0;
+      let currentLayer = Array.from(directIds).filter((cid) => !visited.has(cid));
+      for (const cid of currentLayer) {
+        expectedParentById.set(cid, mapped.id);
+      }
+
+      for (let depth = 1; depth <= SUBAGENT_MAX_DEPTH && currentLayer.length > 0; depth += 1) {
+        for (const cid of currentLayer) visited.add(cid);
+
+        const missing = currentLayer.filter((cid) => !freshById.has(cid));
+        if (missing.length > 0) {
+          const fetched = await runWithConcurrency(missing, SUBAGENT_CONCURRENCY, (cid) =>
+            fetchRawConversationSafe(cid),
+          );
+          for (let i = 0; i < missing.length; i += 1) {
+            const fetchedRaw = fetched[i];
+            if (fetchedRaw) {
+              freshById.set(missing[i], fetchedRaw);
+            }
+          }
+        }
+
+        const nextLayerSet = new Set<string>();
+        for (const cid of currentLayer) {
+          const childRaw = freshById.get(cid);
+          const expectedParent = expectedParentById.get(cid) ?? mapped.id;
+          if (!childRaw || !isDescendantConversation(childRaw, expectedParent, rootId)) {
+            continue;
+          }
+          const childState = normalizeRunState(childRaw.state?.runState);
+          if (isActiveRunState(childState)) {
+            activeCount += 1;
+          } else if (depth < SUBAGENT_MAX_DEPTH) {
+            for (const grandChildId of extractChildIdsFromTranscript(cid)) {
+              if (!visited.has(grandChildId)) {
+                nextLayerSet.add(grandChildId);
+                if (!expectedParentById.has(grandChildId)) {
+                  expectedParentById.set(grandChildId, cid);
+                }
+              }
+            }
+          }
+        }
+        currentLayer = Array.from(nextLayerSet);
+      }
+
+      if (activeCount > 0) {
+        applyResolvedRunStateToSummary(mapped, {
+          runState: 'RUN_STATE_RUNNING',
+          activeSubagentCount: activeCount,
+          waitingForSubagents: true,
+        });
+      }
+    }
+  }
+
   async function listConversations(
     opts: ListConversationsOptions = {},
   ): Promise<ListConversationsResult> {
@@ -1050,7 +1538,13 @@ export function createDesktopSyncBackend(options: DesktopSyncOptions = {}): Sess
       buildProjectNameMap(),
     ]);
 
-    const conversations = (res.conversations ?? []).map((c) => mapConversation(c, projectNames));
+    const rawList = res.conversations ?? [];
+    const conversations = rawList.map((c) => mapConversation(c, projectNames));
+    try {
+      await enrichConversationListWithSubagents(rawList, conversations);
+    } catch {
+      // Never fail listConversations if subagent probing fails
+    }
     const result: ListConversationsResult = { conversations };
     if (res.nextPageToken) result.nextPageToken = res.nextPageToken;
     return result;
@@ -1066,7 +1560,16 @@ export function createDesktopSyncBackend(options: DesktopSyncOptions = {}): Sess
         buildProjectNameMap(),
       ]);
       if (!raw || !raw.id) return null;
-      return mapConversation(raw, projectNames);
+      const mapped = mapConversation(raw, projectNames);
+      if (mapped.runState === 'RUN_STATE_IDLE') {
+        try {
+          const resolved = await resolveEffectiveRunState(raw, { allowLsDiscovery: true });
+          applyResolvedRunStateToSummary(mapped, resolved);
+        } catch {
+          // Keep ownRunState on subagent probe failure
+        }
+      }
+      return mapped;
     } catch (err) {
       const rpcErr = err as ConnectRpcError;
       if (rpcErr.httpStatus === 404 || rpcErr.connectCode === 'not_found') {
@@ -1076,13 +1579,35 @@ export function createDesktopSyncBackend(options: DesktopSyncOptions = {}): Sess
     }
   }
 
-  async function fetchRunStateSafe(conversationId: string): Promise<ConversationRunState> {
-    if (!lsAddress) return 'RUN_STATE_UNKNOWN';
+  async function fetchResolvedRunStateSafe(
+    conversationId: string,
+    opts: { forceRefreshLs?: boolean } = {},
+  ): Promise<{ ownRunState: ConversationRunState; resolved: ResolvedRunState }> {
+    const fallback: ResolvedRunState = {
+      runState: 'RUN_STATE_UNKNOWN',
+      activeSubagentCount: 0,
+      waitingForSubagents: false,
+    };
+    if (!lsAddress) return { ownRunState: 'RUN_STATE_UNKNOWN', resolved: fallback };
     try {
-      const conv = await getConversation(conversationId);
-      return conv?.runState ?? 'RUN_STATE_UNKNOWN';
+      const safeId = assertSafeId(conversationId, 'conversationId');
+      const raw = await callConversationService<RawConversation>(
+        lsAddress,
+        csrfToken,
+        'GetConversation',
+        { conversationId: safeId },
+      );
+      if (!raw || !raw.id) {
+        return { ownRunState: 'RUN_STATE_UNKNOWN', resolved: fallback };
+      }
+      const ownRunState = normalizeRunState(raw.state?.runState);
+      const resolved = await resolveEffectiveRunState(raw, {
+        allowLsDiscovery: true,
+        forceRefreshLs: Boolean(opts.forceRefreshLs),
+      });
+      return { ownRunState, resolved };
     } catch {
-      return 'RUN_STATE_UNKNOWN';
+      return { ownRunState: 'RUN_STATE_UNKNOWN', resolved: fallback };
     }
   }
 
@@ -1109,9 +1634,20 @@ export function createDesktopSyncBackend(options: DesktopSyncOptions = {}): Sess
       const hasMore = filtered.length > limit;
       const slice = hasMore ? filtered.slice(0, limit) : filtered;
       enrichFromFullTranscript(slice, fullPath);
-      const runState = await fetchRunStateSafe(safeId);
+      const { resolved } = await fetchResolvedRunStateSafe(safeId);
       const nextCursor = slice.length > 0 ? slice[slice.length - 1].stepIndex : after;
-      return { conversationId: safeId, entries: slice, runState, totalCount, hasMore, nextCursor };
+      return {
+        conversationId: safeId,
+        entries: slice,
+        runState: resolved.runState,
+        ...(resolved.activeSubagentCount > 0
+          ? { activeSubagentCount: resolved.activeSubagentCount }
+          : {}),
+        ...(resolved.waitingForSubagents ? { waitingForSubagents: true } : {}),
+        totalCount,
+        hasMore,
+        nextCursor,
+      };
     }
 
     if (typeof opts.beforeStepIndex === 'number') {
@@ -1122,13 +1658,17 @@ export function createDesktopSyncBackend(options: DesktopSyncOptions = {}): Sess
     const hasMore = filtered.length > limit;
     const slice = hasMore ? filtered.slice(filtered.length - limit) : filtered;
     enrichFromFullTranscript(slice, fullPath);
-    const runState = await fetchRunStateSafe(safeId);
+    const { resolved } = await fetchResolvedRunStateSafe(safeId);
     const nextCursor = hasMore && slice.length > 0 ? slice[0].stepIndex : undefined;
 
     const response: TranscriptPageResponse = {
       conversationId: safeId,
       entries: slice,
-      runState,
+      runState: resolved.runState,
+      ...(resolved.activeSubagentCount > 0
+        ? { activeSubagentCount: resolved.activeSubagentCount }
+        : {}),
+      ...(resolved.waitingForSubagents ? { waitingForSubagents: true } : {}),
       totalCount,
       hasMore,
     };
@@ -1152,6 +1692,10 @@ export function createDesktopSyncBackend(options: DesktopSyncOptions = {}): Sess
     let lastEmittedStepIndex =
       typeof opts.afterStepIndex === 'number' ? opts.afterStepIndex : -1;
     let lastRunState: ConversationRunState = 'RUN_STATE_UNKNOWN';
+    let lastOwnRunState: ConversationRunState = 'RUN_STATE_UNKNOWN';
+    let lastActiveSubagentCount = 0;
+    let lastWaitingForSubagents = false;
+    let lastTranscriptSig = getTranscriptFileSignature(safeId);
     let initialized = false;
     let runStateCheckInFlight = false;
     let watcher: FSWatcher | null = null;
@@ -1290,16 +1834,22 @@ export function createDesktopSyncBackend(options: DesktopSyncOptions = {}): Sess
       }
     }
 
+    function emitEvent(entries: TranscriptEntry[], reset: boolean): void {
+      listener({
+        conversationId: safeId,
+        entries,
+        runState: lastRunState,
+        ...(lastActiveSubagentCount > 0 ? { activeSubagentCount: lastActiveSubagentCount } : {}),
+        ...(lastWaitingForSubagents ? { waitingForSubagents: true } : {}),
+        ...(reset ? { reset: true } : {}),
+      });
+    }
+
     function tickFileOnly(): void {
       if (disposed) return;
       const { entries, reset } = readDelta();
       if (entries.length > 0 || reset) {
-        listener({
-          conversationId: safeId,
-          entries,
-          runState: lastRunState,
-          ...(reset ? { reset: true } : {}),
-        });
+        emitEvent(entries, reset);
       }
     }
 
@@ -1307,18 +1857,27 @@ export function createDesktopSyncBackend(options: DesktopSyncOptions = {}): Sess
       if (disposed || runStateCheckInFlight || !lsAddress) return;
       runStateCheckInFlight = true;
       try {
-        const nextRunState = await fetchRunStateSafe(safeId);
+        const currentSig = getTranscriptFileSignature(safeId);
+        const transcriptChanged = currentSig !== lastTranscriptSig;
+        lastTranscriptSig = currentSig;
+        const forceRefreshLs =
+          transcriptChanged || lastOwnRunState === 'RUN_STATE_RUNNING';
+
+        const { ownRunState, resolved } = await fetchResolvedRunStateSafe(safeId, {
+          forceRefreshLs,
+        });
         if (disposed) return;
-        const changed = nextRunState !== lastRunState;
-        lastRunState = nextRunState;
+        const changed =
+          resolved.runState !== lastRunState ||
+          resolved.activeSubagentCount !== lastActiveSubagentCount ||
+          resolved.waitingForSubagents !== lastWaitingForSubagents;
+        lastOwnRunState = ownRunState;
+        lastRunState = resolved.runState;
+        lastActiveSubagentCount = resolved.activeSubagentCount;
+        lastWaitingForSubagents = resolved.waitingForSubagents;
         const { entries, reset } = readDelta();
         if (entries.length > 0 || reset || changed) {
-          listener({
-            conversationId: safeId,
-            entries,
-            runState: lastRunState,
-            ...(reset ? { reset: true } : {}),
-          });
+          emitEvent(entries, reset);
         }
       } finally {
         runStateCheckInFlight = false;

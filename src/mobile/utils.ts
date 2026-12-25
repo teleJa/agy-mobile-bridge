@@ -335,10 +335,21 @@ export function safeJsonPretty(value: unknown): string {
   }
 }
 
-export function getRunStateLabel(state: string): string {
+export function getRunStateLabel(
+  state: string,
+  options?: {
+    waitingForSubagents?: boolean;
+    activeSubagentCount?: number;
+  },
+): string {
   switch (state) {
-    case 'RUN_STATE_RUNNING':
+    case 'RUN_STATE_RUNNING': {
+      if (options?.waitingForSubagents) {
+        const count = options.activeSubagentCount ?? 0;
+        return count > 1 ? `等待子代理 (${count})` : '等待子代理';
+      }
       return '运行中';
+    }
     case 'RUN_STATE_CANCELLING':
       return '取消中';
     case 'RUN_STATE_IDLE':

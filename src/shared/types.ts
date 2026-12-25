@@ -174,6 +174,10 @@ export interface ConversationSummary {
   title: string;
   summary: string;
   runState: ConversationRunState;
+  /** Number of active (running/cancelling) descendant subagent conversations when known. */
+  activeSubagentCount?: number;
+  /** True when the main conversation itself is idle while waiting on active subagents. */
+  waitingForSubagents?: boolean;
   createTime: string;
   updateTime: string;
   archived: boolean;
@@ -244,6 +248,8 @@ export interface TranscriptPageResponse {
   conversationId: string;
   entries: TranscriptEntry[];
   runState: ConversationRunState;
+  activeSubagentCount?: number;
+  waitingForSubagents?: boolean;
   totalCount: number;
   hasMore: boolean;
   /** Pass as `beforeStepIndex` to load older entries, or `afterStepIndex` for incremental sync. */
@@ -518,12 +524,16 @@ export type WsServerEvent =
       conversationId: string;
       entries: TranscriptEntry[];
       runState: ConversationRunState;
+      activeSubagentCount?: number;
+      waitingForSubagents?: boolean;
       reset?: boolean;
     }
   | {
       type: 'conversation_state';
       conversationId: string;
       runState: ConversationRunState;
+      activeSubagentCount?: number;
+      waitingForSubagents?: boolean;
       updateTime: string;
       title?: string;
       summary?: string;
