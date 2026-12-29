@@ -926,8 +926,7 @@ describe('desktop-sync backend end-to-end with temp fixtures & mock LS', () => {
     assert.deepEqual(captured.argv, [
       'agentapi',
       'send-message',
-      '--title',
-      'Mobile Connect',
+      '--as-user',
       convId,
       'Hello $(whoami) & `test`',
     ]);
@@ -935,6 +934,79 @@ describe('desktop-sync backend end-to-end with temp fixtures & mock LS', () => {
     assert.equal(captured.csrf, csrfToken);
     assert.equal(captured.proxy, null);
     await backend.dispose?.();
+  });
+
+  it('falls back to legacy --title delivery when --as-user is unsupported, and propagates unrelated errors', async () => {
+    const fakeFallbackBin = join(rootTmp, 'fake-agentapi-fallback.mjs');
+    const callsPath = join(rootTmp, 'fallback-calls.jsonl');
+    writeFileSync(
+      fakeFallbackBin,
+      [
+        '#!/usr/bin/env node',
+        "import { appendFileSync } from 'node:fs';",
+        'const argv = process.argv.slice(2);',
+        `appendFileSync(${JSON.stringify(callsPath)}, JSON.stringify(argv) + '\\n');`,
+        'if (argv.includes("--as-user")) {',
+        '  process.stdout.write(JSON.stringify({ response: {}, error: "--as-user can only be used by a sidecar, such as a scheduled automation" }));',
+        '  process.exit(1);',
+        '}',
+        'process.stdout.write(JSON.stringify({ ok: true }));',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+
+    const backend = createDesktopSyncBackend({
+      lsAddress,
+      csrfToken,
+      agentApiExe: fakeFallbackBin,
+      appDataDir,
+      configDir,
+    });
+    const res = await backend.sendMessage(convId, 'Fallback message');
+    assert.equal(res.delivered, true);
+
+    const calls = readFileSync(callsPath, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as string[]);
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls[0], ['agentapi', 'send-message', '--as-user', convId, 'Fallback message']);
+    assert.deepEqual(calls[1], [
+      'agentapi',
+      'send-message',
+      '--title',
+      'Mobile Connect',
+      convId,
+      'Fallback message',
+    ]);
+
+    // Unrelated error (e.g., conversation not found) must NOT fall back and retry
+    const fakeErrBin = join(rootTmp, 'fake-agentapi-err.mjs');
+    const errCallsPath = join(rootTmp, 'err-calls.jsonl');
+    writeFileSync(
+      fakeErrBin,
+      [
+        '#!/usr/bin/env node',
+        "import { appendFileSync } from 'node:fs';",
+        `appendFileSync(${JSON.stringify(errCallsPath)}, JSON.stringify(process.argv.slice(2)) + '\\n');`,
+        'process.stderr.write("conversation not found\\n");',
+        'process.exit(1);',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+    const errBackend = createDesktopSyncBackend({
+      lsAddress,
+      csrfToken,
+      agentApiExe: fakeErrBin,
+      appDataDir,
+      configDir,
+    });
+    await assert.rejects(() => errBackend.sendMessage(convId, 'Should fail once'));
+    const errCalls = readFileSync(errCallsPath, 'utf8').trim().split('\n');
+    assert.equal(errCalls.length, 1);
+
+    await backend.dispose?.();
+    await errBackend.dispose?.();
   });
 
   it('supports createConversation with deferInitialPrompt: true and still rejects empty prompt otherwise', async () => {

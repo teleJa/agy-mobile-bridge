@@ -379,9 +379,13 @@ export function parseTranscriptLine(rawLine: string): TranscriptEntry | null {
     if (cleaned !== rawContentStr) {
       rawContent = rawContentStr;
     }
+    const mobileImages = extractMobileAttachedImages(rawContentStr);
+    if (mobileImages.length > 0 || rawContentStr.includes('<MOBILE_ATTACHED_IMAGES>')) {
+      viaMobile = true;
+    }
     const mergedImages = mergeTranscriptImages(
       extractUploadedImages(rawContentStr),
-      extractMobileAttachedImages(rawContentStr),
+      mobileImages,
     );
     if (mergedImages.length > 0) {
       images = mergedImages;
@@ -969,6 +973,9 @@ function enrichFromFullTranscript(entries: TranscriptEntry[], fullPath: string):
       let text = rawText;
       if (entry.type === 'USER_INPUT') {
         text = stripMobileAttachedImages(unwrapUserRequest(rawText));
+        if (rawText.includes('<MOBILE_ATTACHED_IMAGES>')) {
+          entry.viaMobile = true;
+        }
       } else if (entry.type === 'SYSTEM_MESSAGE') {
         const parsedSys = parseMobileSystemMessage(rawText);
         if (parsedSys && parsedSys.isMobile) {
@@ -1094,6 +1101,20 @@ function setBoundedMapEntry<K, V>(map: Map<K, V>, key: K, value: V, maxEntries: 
     if (oldest === undefined) break;
     map.delete(oldest);
   }
+}
+
+function isAsUserUnsupportedError(err: unknown): boolean {
+  const parts: string[] = [];
+  if (err instanceof Error && err.message) parts.push(err.message);
+  if (typeof err === 'object' && err !== null) {
+    const rec = err as Record<string, unknown>;
+    if (typeof rec.stderr === 'string') parts.push(rec.stderr);
+    if (typeof rec.stdout === 'string') parts.push(rec.stdout);
+  }
+  const combined = parts.join('\n');
+  return /(?:only be used by a sidecar|unknown flag[^\n]*as-user|flag provided but not defined[^\n]*as-user|unrecognized[^\n]*as-user|--as-user[^\n]*(?:not supported|unknown|invalid|only))/i.test(
+    combined,
+  );
 }
 
 export function createDesktopSyncBackend(options: DesktopSyncOptions = {}): SessionBackend {
@@ -2158,26 +2179,36 @@ export function createDesktopSyncBackend(options: DesktopSyncOptions = {}): Sess
 
     const title = opts.title?.trim() || MOBILE_MESSAGE_TITLE;
     const file = agentApiExe || 'agentapi';
-    const args = [
-      ...(agentApiExe ? ['agentapi'] : []),
-      'send-message',
-      '--title',
-      title,
-      safeId,
-      deliveredContent,
-    ];
+    const baseArgs = [...(agentApiExe ? ['agentapi'] : []), 'send-message'];
+    // Send as an interactive user message (--as-user, available to sidecars) so
+    // desktop Antigravity displays the mobile message as a normal user bubble
+    // instead of a hidden <SYSTEM_MESSAGE>. Note: --title is rejected when
+    // combined with --as-user.
+    const asUserArgs = [...baseArgs, '--as-user', safeId, deliveredContent];
+    const legacyArgs = [...baseArgs, '--title', title, safeId, deliveredContent];
 
     const env = stripProxyEnv(process.env);
     if (lsAddress) env.ANTIGRAVITY_LS_ADDRESS = lsAddress;
     if (csrfToken) env.ANTIGRAVITY_CSRF_TOKEN = csrfToken;
     if (opts.projectId) env.ANTIGRAVITY_PROJECT_ID = opts.projectId;
 
-    await execFileAsync(file, args, {
-      encoding: 'utf8',
+    const execOpts = {
+      encoding: 'utf8' as const,
       timeout: AGENTAPI_TIMEOUT_MS,
       env,
       maxBuffer: 2 * 1024 * 1024,
-    });
+    };
+
+    try {
+      await execFileAsync(file, asUserArgs, execOpts);
+    } catch (err) {
+      if (!isAsUserUnsupportedError(err)) {
+        throw err;
+      }
+      // Graceful fallback for older Antigravity versions or non-sidecar runs
+      // that do not support `--as-user`.
+      await execFileAsync(file, legacyArgs, execOpts);
+    }
 
     return {
       conversationId: safeId,

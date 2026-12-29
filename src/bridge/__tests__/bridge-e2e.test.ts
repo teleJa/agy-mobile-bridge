@@ -1378,7 +1378,8 @@ describe('bridge end-to-end: Control API + Mobile HTTP/WS security + pairing + l
       }),
     );
 
-    // Fake agentapi that simulates real Antigravity writing SYSTEM_MESSAGE into transcript.jsonl
+    // Fake agentapi that simulates real Antigravity writing USER_INPUT (with --as-user)
+    // or legacy SYSTEM_MESSAGE into transcript.jsonl
     const fakeAgentApi = join(tmpRoot, 'fake-agentapi-e2e.mjs');
     const counterPath = join(tmpRoot, 'step-counter.txt');
     writeFileSync(counterPath, '0');
@@ -1389,7 +1390,12 @@ describe('bridge end-to-end: Control API + Mobile HTTP/WS security + pairing + l
         "import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';",
         "import { join } from 'node:path';",
         'const args = process.argv.slice(2);',
+        'const asUser = args.includes("--as-user");',
         'const titleIdx = args.indexOf("--title");',
+        'if (asUser && titleIdx >= 0) {',
+        '  process.stdout.write(JSON.stringify({ response: {}, error: "--title cannot be used with --as-user" }));',
+        '  process.exit(1);',
+        '}',
         'const title = titleIdx >= 0 ? args[titleIdx + 1] : "Mobile Connect";',
         'const convId = args[args.length - 2];',
         'const content = args[args.length - 1];',
@@ -1399,8 +1405,13 @@ describe('bridge end-to-end: Control API + Mobile HTTP/WS security + pairing + l
         'writeFileSync(counterPath, String(stepIndex + 1));',
         'const logsDir = join(appDataDir, "brain", convId, ".system_generated", "logs");',
         'mkdirSync(logsDir, { recursive: true });',
-        'const sysContent = `The following is a <SYSTEM_MESSAGE> not actually sent by the user.\\n\\n<SYSTEM_MESSAGE>\\n[Message] timestamp=2026-12-11T05:50:00Z sender=agy-mobile-bridge/bridge title=${title} priority=MESSAGE_PRIORITY_HIGH content=${content}\\n</SYSTEM_MESSAGE>`;',
-        'appendFileSync(join(logsDir, "transcript.jsonl"), JSON.stringify({ step_index: stepIndex, source: "SYSTEM", type: "SYSTEM_MESSAGE", status: "DONE", created_at: "2026-12-11T05:50:00Z", content: sysContent }) + "\\n");',
+        'if (asUser) {',
+        '  const userContent = `<USER_REQUEST>\\n${content}\\n</USER_REQUEST>`;',
+        '  appendFileSync(join(logsDir, "transcript.jsonl"), JSON.stringify({ step_index: stepIndex, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: "2026-12-11T05:50:00Z", content: userContent }) + "\\n");',
+        '} else {',
+        '  const sysContent = `The following is a <SYSTEM_MESSAGE> not actually sent by the user.\\n\\n<SYSTEM_MESSAGE>\\n[Message] timestamp=2026-12-11T05:50:00Z sender=agy-mobile-bridge/bridge title=${title} priority=MESSAGE_PRIORITY_HIGH content=${content}\\n</SYSTEM_MESSAGE>`;',
+        '  appendFileSync(join(logsDir, "transcript.jsonl"), JSON.stringify({ step_index: stepIndex, source: "SYSTEM", type: "SYSTEM_MESSAGE", status: "DONE", created_at: "2026-12-11T05:50:00Z", content: sysContent }) + "\\n");',
+        '}',
         'process.stdout.write(JSON.stringify({ ok: true }));',
       ].join('\n'),
       { mode: 0o755 },
@@ -2271,7 +2282,7 @@ describe('bridge end-to-end: Control API + Mobile HTTP/WS security + pairing + l
     );
     writeFileSync(
       fakeAgentApi,
-      `#!/usr/bin/env node\nimport { appendFileSync } from 'node:fs';\nappendFileSync(${JSON.stringify(sentMessagesFile)}, JSON.stringify({ id: process.argv[6], content: process.argv[7] }) + '\\n');\nprocess.stdout.write(JSON.stringify({ ok: true }));\n`,
+      `#!/usr/bin/env node\nimport { appendFileSync } from 'node:fs';\nconst args = process.argv.slice(2);\nappendFileSync(${JSON.stringify(sentMessagesFile)}, JSON.stringify({ id: args[args.length - 2], content: args[args.length - 1], asUser: args.includes('--as-user') }) + '\\n');\nprocess.stdout.write(JSON.stringify({ ok: true }));\n`,
       { mode: 0o755 },
     );
 
